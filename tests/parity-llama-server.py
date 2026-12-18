@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Numerical parity harness comparing takt Metal against llama-server /v1/systemone."""
+"""Numerical parity harness comparing takt against llama-server /v1/systemone."""
 
 import argparse
 import json
+import os
 import subprocess
+import urllib.parse
 import urllib.request
 
 
@@ -93,6 +95,21 @@ CASES = [
 ]
 
 
+def verify_server_model(endpoint: str, model_path: str, timeout: float) -> None:
+    parsed = urllib.parse.urlsplit(endpoint)
+    models_url = urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, "/v1/models", "", "")
+    )
+    with urllib.request.urlopen(models_url, timeout=timeout) as resp:
+        data = json.loads(resp.read())
+    ids = [entry.get("id", "") for entry in data.get("data", [])]
+    expected_base = os.path.basename(model_path).lower()
+    if ids and not any(expected_base in os.path.basename(mid).lower() for mid in ids):
+        raise AssertionError(
+            f"llama-server models {ids} do not match expected model file {expected_base}"
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--takt", default="./build/takt", help="Path to takt CLI binary")
@@ -104,9 +121,13 @@ def main() -> int:
     )
     parser.add_argument("--backend", default="metal", choices=["auto", "metal", "cpu"])
     parser.add_argument("--tolerance", type=float, default=0.01)
+    parser.add_argument("--timeout", type=float, default=30.0)
     args = parser.parse_args()
 
+    verify_server_model(args.endpoint, args.model, args.timeout)
+
     max_diff = 0.0
+    max_score_diff = 0.0
     for case in CASES:
         payload = json.dumps({"state": case["state"], "questions": case["questions"]})
         proc = subprocess.run(
@@ -114,8 +135,13 @@ def main() -> int:
             input=payload,
             text=True,
             capture_output=True,
-            check=True,
+            timeout=args.timeout,
         )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"takt failed (exit {proc.returncode}) on {case['name']}:\n"
+                f"stderr: {proc.stderr}\nstdout: {proc.stdout}"
+            )
         takt_res = json.loads(proc.stdout)
 
         req = urllib.request.Request(
@@ -123,7 +149,7 @@ def main() -> int:
             data=payload.encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=args.timeout) as resp:
             llama_res = json.loads(resp.read())
 
         print(f"=== {case['name']} ===")
@@ -132,26 +158,47 @@ def main() -> int:
             ta = takt_res["answers"][qid]
             qtype = question["type"]
             if qtype == "choice":
-                md = max(abs(la["probabilities"][k] - ta["probabilities"][k]) for k in la["probabilities"])
+                md = max(
+                    abs(la["probabilities"][k] - ta["probabilities"][k])
+                    for k in la["probabilities"]
+                )
                 max_diff = max(max_diff, md)
-                print(f"  [{qid}] choice: takt={ta['choice']} vs llama={la['choice']} (max_diff={md:.5f})")
+                print(
+                    f"  [{qid}] choice: takt={ta['choice']} vs llama={la['choice']} "
+                    f"(max_diff={md:.5f})"
+                )
                 if ta["choice"] != la["choice"]:
-                    raise AssertionError(f"Choice mismatch on {qid}: {ta['choice']} != {la['choice']}")
+                    raise AssertionError(
+                        f"Choice mismatch on {qid}: {ta['choice']} != {la['choice']}"
+                    )
             elif qtype == "score":
                 md = max(
                     abs(la["probabilities"][str(i)] - ta["probabilities"][str(i)])
                     for i in range(len(la["probabilities"]))
                 )
+                sd = abs(la["score"] - ta["score"])
                 max_diff = max(max_diff, md)
-                print(f"  [{qid}] score : takt={ta['score']:.4f} vs llama={la['score']:.4f} (max_diff={md:.5f})")
+                max_score_diff = max(max_score_diff, sd)
+                print(
+                    f"  [{qid}] score : takt={ta['score']:.4f} vs llama={la['score']:.4f} "
+                    f"(prob_diff={md:.5f}, score_diff={sd:.5f})"
+                )
             elif qtype == "noul":
                 md = abs(la["noul"] - ta["probability"])
                 max_diff = max(max_diff, md)
-                print(f"  [{qid}] noul  : takt={ta['probability']:.4f} vs llama={la['noul']:.4f} (diff={md:.5f})")
+                print(
+                    f"  [{qid}] noul  : takt={ta['probability']:.4f} vs llama={la['noul']:.4f} "
+                    f"(diff={md:.5f})"
+                )
 
-    print(f"\nMax probability diff across all cases: {max_diff:.5f} (tolerance {args.tolerance})")
+    print(
+        f"\nMax probability diff: {max_diff:.5f}, max score diff: {max_score_diff:.5f} "
+        f"(tolerance {args.tolerance})"
+    )
     if max_diff >= args.tolerance:
         raise AssertionError(f"Max probability diff {max_diff:.5f} >= {args.tolerance}")
+    if max_score_diff >= args.tolerance:
+        raise AssertionError(f"Max score diff {max_score_diff:.5f} >= {args.tolerance}")
     return 0
 
 

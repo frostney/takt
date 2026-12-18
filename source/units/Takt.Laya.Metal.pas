@@ -50,7 +50,7 @@ type
     FTokenEmbedding: TMetalWeightMatrix;
     FTokenEmbeddingNorm: TTaktMetalBuffer;
     FOutputNorm: TTaktMetalBuffer;
-    FTokenTypeBuffers: array[0..2] of TTaktMetalBuffer;
+    FTokenTypeBuffers: array[0..LAYA_TOKEN_TYPE_COUNT - 1] of TTaktMetalBuffer;
     FEncoderLayers: array of TMetalEncoderLayer;
     FDecisionLayers: array of TMetalDecisionLayer;
     FScorer: TLayaScorerWeights;
@@ -58,9 +58,11 @@ type
     FMaxWeightElements: Int64;
     FResidentBytes: Int64;
     function UploadFloat32Tensor(const AGGUF: TTaktGGUFFile;
-      const AName: UTF8String): TTaktMetalBuffer;
+      const AName: UTF8String; const ADimensionZero: UInt64;
+      const ADimensionOne: UInt64 = 0): TTaktMetalBuffer;
     function UploadMatrixTensor(const AGGUF: TTaktGGUFFile;
-      const AName: UTF8String): TMetalWeightMatrix;
+      const AName: UTF8String; const ADimensionZero,
+      ADimensionOne: UInt64): TMetalWeightMatrix;
     procedure ReleaseMatrix(var AMatrix: TMetalWeightMatrix);
   public
     constructor CreateFromGGUF(const AGGUF: TTaktGGUFFile;
@@ -84,8 +86,8 @@ type
   TLayaMetalWorkspace = class
   private
     FWeights: TLayaMetalWeights;
-    FWeightsRef: IInterface;
-    FCapacitySeqLen: Integer;
+    FWeightsInterface: IInterface;
+    FCapacitySequenceLength: Integer;
     FTokenIdsBuffer: TTaktMetalBuffer;
     FWeightScratchF16: TTaktMetalBuffer;
     FHiddenBuffer: TTaktMetalBuffer;
@@ -94,29 +96,32 @@ type
     FQueryBuffer: TTaktMetalBuffer;
     FKeyBuffer: TTaktMetalBuffer;
     FValueBuffer: TTaktMetalBuffer;
-    FAttnOutBuffer: TTaktMetalBuffer;
-    FProjBuffer: TTaktMetalBuffer;
+    FAttentionOutputBuffer: TTaktMetalBuffer;
+    FProjectionBuffer: TTaktMetalBuffer;
     FFFNUpBuffer: TTaktMetalBuffer;
     FFFNGatedBuffer: TTaktMetalBuffer;
     procedure ReleaseSequenceBuffers;
     procedure EnsureCapacity(const ASequenceLength: Integer);
-    procedure EncodeEmbedAndNorm(const ACmd: TTaktMetalCommandBuffer;
-      const ASeqLen: UInt32);
-    procedure EncodeLayerNorm(const ACmd: TTaktMetalCommandBuffer;
+    procedure EncodeEmbedAndNorm(const ACommandBuffer: TTaktMetalCommandBuffer;
+      const ASequenceLength: UInt32);
+    procedure EncodeLayerNorm(const ACommandBuffer: TTaktMetalCommandBuffer;
       const AInput, AWeight, ABias, AOutput: TTaktMetalBuffer;
-      const ARows, ACols: UInt32; const AHasBias: Boolean);
-    procedure EncodeBiasResidualReLU(const ACmd: TTaktMetalCommandBuffer;
+      const ARows, AColumns: UInt32; const AHasBias: Boolean);
+    procedure EncodeBiasResidualReLU(
+      const ACommandBuffer: TTaktMetalCommandBuffer;
       const ATarget, AResidual, ABias: TTaktMetalBuffer;
-      const ARows, ACols, AMode, AApplyReLU: UInt32);
-    procedure EncodeSplitQKVAndAttention(const ACmd: TTaktMetalCommandBuffer;
+      const ARows, AColumns, AMode, AApplyReLU: UInt32);
+    procedure EncodeSplitQKVAndAttention(
+      const ACommandBuffer: TTaktMetalCommandBuffer;
       const ABias: TTaktMetalBuffer; const AHasBias, AApplyRoPE: Boolean;
-      const ARoPETheta: Single; const AWindowHalf, ASeqLen: UInt32);
-    procedure EncodeGeGLU(const ACmd: TTaktMetalCommandBuffer;
-      const ASeqLen, AInterSize: UInt32);
-    procedure EncodeEncoderLayer(const ACmd: TTaktMetalCommandBuffer;
-      const ALayerIndex: Integer; const ASeqLen: UInt32);
-    procedure EncodeDecisionLayer(const ACmd: TTaktMetalCommandBuffer;
-      const ALayerIndex: Integer; const ASeqLen: UInt32);
+      const ARoPETheta: Single; const AWindowHalfWidth,
+      ASequenceLength: UInt32);
+    procedure EncodeGeGLU(const ACommandBuffer: TTaktMetalCommandBuffer;
+      const ASequenceLength, AIntermediateSize: UInt32);
+    procedure EncodeEncoderLayer(const ACommandBuffer: TTaktMetalCommandBuffer;
+      const ALayerIndex: Integer; const ASequenceLength: UInt32);
+    procedure EncodeDecisionLayer(const ACommandBuffer: TTaktMetalCommandBuffer;
+      const ALayerIndex: Integer; const ASequenceLength: UInt32);
   public
     constructor Create(const AWeights: TLayaMetalWeights);
     destructor Destroy; override;
@@ -134,57 +139,62 @@ uses
   Takt.Quant;
 
 type
-  TEmbedParams = packed record
-    SeqLen: UInt32;
-    Hidden: UInt32;
+  TEmbedParameters = packed record
+    SequenceLength: UInt32;
+    HiddenSize: UInt32;
     IsQ8: UInt32;
     Epsilon: Single;
   end;
 
-  TNormParams = packed record
+  TNormParameters = packed record
     Rows: UInt32;
-    Cols: UInt32;
+    Columns: UInt32;
     HasBias: UInt32;
     Epsilon: Single;
   end;
 
-  TBiasParams = packed record
+  TBiasParameters = packed record
     Rows: UInt32;
-    Cols: UInt32;
+    Columns: UInt32;
     AddResidual: UInt32;
     ApplyReLU: UInt32;
   end;
 
-  TRoPEParams = packed record
-    SeqLen: UInt32;
-    NumHeads: UInt32;
-    HeadDim: UInt32;
+  TRoPEParameters = packed record
+    SequenceLength: UInt32;
+    HeadCount: UInt32;
+    HeadDimension: UInt32;
     HasBias: UInt32;
     ApplyRoPE: UInt32;
     RoPETheta: Single;
   end;
 
-  TAttnParams = packed record
-    SeqLen: UInt32;
-    NumHeads: UInt32;
-    HeadDim: UInt32;
-    WindowHalf: UInt32;
+  TAttentionParameters = packed record
+    SequenceLength: UInt32;
+    HeadCount: UInt32;
+    HeadDimension: UInt32;
+    WindowHalfWidth: UInt32;
     Scale: Single;
   end;
 
-  TGeGLUParams = packed record
+  TGeGLUParameters = packed record
     Rows: UInt32;
-    Inter: UInt32;
+    IntermediateSize: UInt32;
   end;
 
 function TLayaMetalWeights.UploadFloat32Tensor(const AGGUF: TTaktGGUFFile;
-  const AName: UTF8String): TTaktMetalBuffer;
+  const AName: UTF8String; const ADimensionZero,
+  ADimensionOne: UInt64): TTaktMetalBuffer;
 var
+  TensorInfo: TGGUFTensorInfo;
   Values: TSingleArray;
   ByteCount: Int64;
 begin
-  if not AGGUF.ReadTensorFloat32(AName, Values) then
-    raise Exception.CreateFmt('Laya GGUF missing required tensor "%s"',
+  TensorInfo := TaktRequireTensorShape(AGGUF, AName, ADimensionZero,
+    ADimensionOne);
+  if (not AGGUF.ReadTensorFloat32(AName, Values)) or
+    (Int64(Length(Values)) <> TensorInfo.ElementCount) then
+    raise Exception.CreateFmt('Laya GGUF failed to read tensor "%s"',
       [string(AName)]);
   ByteCount := Int64(Length(Values)) * SizeOf(Single);
   Result := FMetal.CreateBufferWithBytes(@Values[0], NativeUInt(ByteCount));
@@ -192,7 +202,8 @@ begin
 end;
 
 function TLayaMetalWeights.UploadMatrixTensor(const AGGUF: TTaktGGUFFile;
-  const AName: UTF8String): TMetalWeightMatrix;
+  const AName: UTF8String; const ADimensionZero,
+  ADimensionOne: UInt64): TMetalWeightMatrix;
 var
   TensorInfo: TGGUFTensorInfo;
   RawBytes: TBytes;
@@ -201,9 +212,8 @@ var
   I: Integer;
 begin
   Result := Default(TMetalWeightMatrix);
-  if not AGGUF.TryFindTensor(AName, TensorInfo) then
-    raise Exception.CreateFmt('Laya GGUF missing required tensor "%s"',
-      [string(AName)]);
+  TensorInfo := TaktRequireTensorShape(AGGUF, AName, ADimensionZero,
+    ADimensionOne);
 
   if TensorInfo.ElementCount > FMaxWeightElements then
     FMaxWeightElements := TensorInfo.ElementCount;
@@ -222,7 +232,8 @@ begin
   end;
 
   // Convert F32/BF16 matrices to FP16 for native MPSMatrixMultiplication.
-  if not AGGUF.ReadTensorFloat32(AName, FloatValues) then
+  if (not AGGUF.ReadTensorFloat32(AName, FloatValues)) or
+    (Int64(Length(FloatValues)) <> TensorInfo.ElementCount) then
     raise Exception.CreateFmt('Failed to read tensor "%s"', [string(AName)]);
   SetLength(HalfValues, Length(FloatValues));
   for I := 0 to High(FloatValues) do
@@ -245,91 +256,113 @@ constructor TLayaMetalWeights.CreateFromGGUF(const AGGUF: TTaktGGUFFile;
 var
   I: Integer;
   GlobalLayer: Integer;
-  Prefix: UTF8String;
+  Hidden: UInt64;
+  EncoderIntermediate: UInt64;
+  DecisionIntermediate: UInt64;
   TokenTypes: TSingleArray;
   HiddenBytes: NativeUInt;
   OptionalInfo: TGGUFTensorInfo;
 begin
   inherited Create;
+  if AConfig.HeadDimension > LAYA_METAL_MAX_HEAD_DIMENSION then
+    raise Exception.CreateFmt(
+      'Laya Metal backend supports head dimension <= %d (got %d)',
+      [LAYA_METAL_MAX_HEAD_DIMENSION, AConfig.HeadDimension]);
+
   FConfig := AConfig;
   FMetal := TTaktMetalContext.Create;
   FMaxWeightElements := 0;
   FResidentBytes := 0;
 
+  Hidden := UInt64(AConfig.HiddenSize);
+  EncoderIntermediate := UInt64(AConfig.EncoderIntermediateSize);
+  DecisionIntermediate := UInt64(AConfig.DecisionIntermediateSize);
+
   FDummyBuffer := FMetal.CreateBuffer(64);
-  FTokenEmbedding := UploadMatrixTensor(AGGUF, 'token_embd.weight');
+  FTokenEmbedding := UploadMatrixTensor(AGGUF, 'token_embd.weight', Hidden,
+    UInt64(AConfig.VocabSize));
   // Do not let token_embd (vocab * hidden) inflate per-layer scratch buffer.
   FMaxWeightElements := 0;
 
-  FTokenEmbeddingNorm := UploadFloat32Tensor(AGGUF, 'token_embd_norm.weight');
-  FOutputNorm := UploadFloat32Tensor(AGGUF, 'output_norm.weight');
+  FTokenEmbeddingNorm := UploadFloat32Tensor(AGGUF, 'token_embd_norm.weight',
+    Hidden);
+  FOutputNorm := UploadFloat32Tensor(AGGUF, 'output_norm.weight', Hidden);
 
-  if not AGGUF.ReadTensorFloat32('token_types.weight', TokenTypes) then
-    raise Exception.Create('Laya GGUF missing token_types.weight');
+  TaktRequireTensorShape(AGGUF, 'token_types.weight', Hidden,
+    LAYA_TOKEN_TYPE_COUNT);
+  if (not AGGUF.ReadTensorFloat32('token_types.weight', TokenTypes)) or
+    (Int64(Length(TokenTypes)) <> Int64(Hidden * LAYA_TOKEN_TYPE_COUNT)) then
+    raise Exception.Create('Laya GGUF failed to read token_types.weight');
   HiddenBytes := NativeUInt(AConfig.HiddenSize) * SizeOf(Single);
-  for I := 0 to 2 do
+  for I := 0 to LAYA_TOKEN_TYPE_COUNT - 1 do
   begin
     FTokenTypeBuffers[I] := FMetal.CreateBufferWithBytes(
       @TokenTypes[I * AConfig.HiddenSize], HiddenBytes);
     Inc(FResidentBytes, Int64(HiddenBytes));
   end;
 
-  TaktLoadLayaScorerWeights(AGGUF, FScorer);
+  TaktLoadLayaScorerWeights(AGGUF, AConfig.HiddenSize, FScorer);
 
   SetLength(FEncoderLayers, AConfig.EncoderLayerCount);
   for I := 0 to AConfig.EncoderLayerCount - 1 do
   begin
-    Prefix := UTF8String('blk.' + IntToStr(I) + '.');
-    if AGGUF.TryFindTensor(Prefix + 'attn_norm.weight', OptionalInfo) then
+    if AGGUF.TryFindTensor(TaktLayaBlockTensorName(I, 'attn_norm.weight'),
+      OptionalInfo) then
     begin
       FEncoderLayers[I].HasAttentionNorm := True;
-      FEncoderLayers[I].AttentionNorm :=
-        UploadFloat32Tensor(AGGUF, Prefix + 'attn_norm.weight');
+      FEncoderLayers[I].AttentionNorm := UploadFloat32Tensor(AGGUF,
+        TaktLayaBlockTensorName(I, 'attn_norm.weight'), Hidden);
     end
     else
       FEncoderLayers[I].HasAttentionNorm := False;
 
-    FEncoderLayers[I].AttentionQKV :=
-      UploadMatrixTensor(AGGUF, Prefix + 'attn_qkv.weight');
-    FEncoderLayers[I].AttentionOutput :=
-      UploadMatrixTensor(AGGUF, Prefix + 'attn_output.weight');
-    FEncoderLayers[I].FFNNorm :=
-      UploadFloat32Tensor(AGGUF, Prefix + 'ffn_norm.weight');
-    FEncoderLayers[I].FFNUp :=
-      UploadMatrixTensor(AGGUF, Prefix + 'ffn_up.weight');
-    FEncoderLayers[I].FFNDown :=
-      UploadMatrixTensor(AGGUF, Prefix + 'ffn_down.weight');
+    FEncoderLayers[I].AttentionQKV := UploadMatrixTensor(AGGUF,
+      TaktLayaBlockTensorName(I, 'attn_qkv.weight'), Hidden, 3 * Hidden);
+    FEncoderLayers[I].AttentionOutput := UploadMatrixTensor(AGGUF,
+      TaktLayaBlockTensorName(I, 'attn_output.weight'), Hidden, Hidden);
+    FEncoderLayers[I].FFNNorm := UploadFloat32Tensor(AGGUF,
+      TaktLayaBlockTensorName(I, 'ffn_norm.weight'), Hidden);
+    FEncoderLayers[I].FFNUp := UploadMatrixTensor(AGGUF,
+      TaktLayaBlockTensorName(I, 'ffn_up.weight'), Hidden,
+      2 * EncoderIntermediate);
+    FEncoderLayers[I].FFNDown := UploadMatrixTensor(AGGUF,
+      TaktLayaBlockTensorName(I, 'ffn_down.weight'), EncoderIntermediate,
+      Hidden);
   end;
 
   SetLength(FDecisionLayers, AConfig.DecisionLayerCount);
   for I := 0 to AConfig.DecisionLayerCount - 1 do
   begin
     GlobalLayer := AConfig.EncoderLayerCount + I;
-    Prefix := UTF8String('blk.' + IntToStr(GlobalLayer) + '.');
-    FDecisionLayers[I].AttentionNorm :=
-      UploadFloat32Tensor(AGGUF, Prefix + 'attn_norm.weight');
-    FDecisionLayers[I].AttentionNormBias :=
-      UploadFloat32Tensor(AGGUF, Prefix + 'attn_norm.bias');
-    FDecisionLayers[I].AttentionQKV :=
-      UploadMatrixTensor(AGGUF, Prefix + 'attn_qkv.weight');
-    FDecisionLayers[I].AttentionQKVBias :=
-      UploadFloat32Tensor(AGGUF, Prefix + 'attn_qkv.bias');
-    FDecisionLayers[I].AttentionOutput :=
-      UploadMatrixTensor(AGGUF, Prefix + 'attn_output.weight');
-    FDecisionLayers[I].AttentionOutputBias :=
-      UploadFloat32Tensor(AGGUF, Prefix + 'attn_output.bias');
-    FDecisionLayers[I].FFNNorm :=
-      UploadFloat32Tensor(AGGUF, Prefix + 'ffn_norm.weight');
-    FDecisionLayers[I].FFNNormBias :=
-      UploadFloat32Tensor(AGGUF, Prefix + 'ffn_norm.bias');
-    FDecisionLayers[I].FFNUp :=
-      UploadMatrixTensor(AGGUF, Prefix + 'ffn_up.weight');
-    FDecisionLayers[I].FFNUpBias :=
-      UploadFloat32Tensor(AGGUF, Prefix + 'ffn_up.bias');
-    FDecisionLayers[I].FFNDown :=
-      UploadMatrixTensor(AGGUF, Prefix + 'ffn_down.weight');
-    FDecisionLayers[I].FFNDownBias :=
-      UploadFloat32Tensor(AGGUF, Prefix + 'ffn_down.bias');
+    FDecisionLayers[I].AttentionNorm := UploadFloat32Tensor(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'attn_norm.weight'), Hidden);
+    FDecisionLayers[I].AttentionNormBias := UploadFloat32Tensor(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'attn_norm.bias'), Hidden);
+    FDecisionLayers[I].AttentionQKV := UploadMatrixTensor(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'attn_qkv.weight'), Hidden,
+      3 * Hidden);
+    FDecisionLayers[I].AttentionQKVBias := UploadFloat32Tensor(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'attn_qkv.bias'), 3 * Hidden);
+    FDecisionLayers[I].AttentionOutput := UploadMatrixTensor(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'attn_output.weight'), Hidden,
+      Hidden);
+    FDecisionLayers[I].AttentionOutputBias := UploadFloat32Tensor(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'attn_output.bias'), Hidden);
+    FDecisionLayers[I].FFNNorm := UploadFloat32Tensor(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'ffn_norm.weight'), Hidden);
+    FDecisionLayers[I].FFNNormBias := UploadFloat32Tensor(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'ffn_norm.bias'), Hidden);
+    FDecisionLayers[I].FFNUp := UploadMatrixTensor(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'ffn_up.weight'), Hidden,
+      DecisionIntermediate);
+    FDecisionLayers[I].FFNUpBias := UploadFloat32Tensor(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'ffn_up.bias'),
+      DecisionIntermediate);
+    FDecisionLayers[I].FFNDown := UploadMatrixTensor(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'ffn_down.weight'),
+      DecisionIntermediate, Hidden);
+    FDecisionLayers[I].FFNDownBias := UploadFloat32Tensor(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'ffn_down.bias'), Hidden);
   end;
 end;
 
@@ -363,7 +396,7 @@ begin
       ReleaseMatrix(FEncoderLayers[I].FFNUp);
       ReleaseMatrix(FEncoderLayers[I].FFNDown);
     end;
-    for I := 0 to 2 do
+    for I := 0 to LAYA_TOKEN_TYPE_COUNT - 1 do
       FMetal.ReleaseObject(FTokenTypeBuffers[I]);
     FMetal.ReleaseObject(FOutputNorm);
     FMetal.ReleaseObject(FTokenEmbeddingNorm);
@@ -398,8 +431,8 @@ var
 begin
   inherited Create;
   FWeights := AWeights;
-  FWeightsRef := AWeights;
-  FCapacitySeqLen := 0;
+  FWeightsInterface := AWeights;
+  FCapacitySequenceLength := 0;
   ScratchBytes := NativeUInt(Max(Int64(64), AWeights.MaxWeightElements)) * 2;
   FWeightScratchF16 := AWeights.Metal.CreateBuffer(ScratchBytes);
 end;
@@ -408,7 +441,7 @@ destructor TLayaMetalWorkspace.Destroy;
 begin
   ReleaseSequenceBuffers;
   FWeights.Metal.ReleaseObject(FWeightScratchF16);
-  FWeightsRef := nil;
+  FWeightsInterface := nil;
   inherited Destroy;
 end;
 
@@ -421,8 +454,8 @@ begin
   FWeights.Metal.ReleaseObject(FQueryBuffer);
   FWeights.Metal.ReleaseObject(FKeyBuffer);
   FWeights.Metal.ReleaseObject(FValueBuffer);
-  FWeights.Metal.ReleaseObject(FAttnOutBuffer);
-  FWeights.Metal.ReleaseObject(FProjBuffer);
+  FWeights.Metal.ReleaseObject(FAttentionOutputBuffer);
+  FWeights.Metal.ReleaseObject(FProjectionBuffer);
   FWeights.Metal.ReleaseObject(FFFNUpBuffer);
   FWeights.Metal.ReleaseObject(FFFNGatedBuffer);
   FTokenIdsBuffer := nil;
@@ -432,386 +465,386 @@ begin
   FQueryBuffer := nil;
   FKeyBuffer := nil;
   FValueBuffer := nil;
-  FAttnOutBuffer := nil;
-  FProjBuffer := nil;
+  FAttentionOutputBuffer := nil;
+  FProjectionBuffer := nil;
   FFFNUpBuffer := nil;
   FFFNGatedBuffer := nil;
-  FCapacitySeqLen := 0;
+  FCapacitySequenceLength := 0;
 end;
 
 procedure TLayaMetalWorkspace.EnsureCapacity(const ASequenceLength: Integer);
 var
-  NewCap: Integer;
+  PreviousCapacity: Integer;
+  NewCapacity: Integer;
   Hidden: NativeUInt;
-  MaxUp: NativeUInt;
-  MaxGate: NativeUInt;
+  MaxUpWidth: NativeUInt;
+  MaxGateWidth: NativeUInt;
   Metal: TTaktMetalContext;
 begin
-  if ASequenceLength <= FCapacitySeqLen then
+  if ASequenceLength <= FCapacitySequenceLength then
     Exit;
+  PreviousCapacity := FCapacitySequenceLength;
   ReleaseSequenceBuffers;
 
-  NewCap := Max(64, ASequenceLength);
-  if NewCap < FCapacitySeqLen * 2 then
-    NewCap := FCapacitySeqLen * 2;
+  NewCapacity := Max(64, ASequenceLength);
+  if NewCapacity < PreviousCapacity * 2 then
+    NewCapacity := PreviousCapacity * 2;
 
   Hidden := NativeUInt(FWeights.Config.HiddenSize);
-  MaxUp := NativeUInt(Max(FWeights.Config.EncoderIntermediateSize * 2,
+  MaxUpWidth := NativeUInt(Max(FWeights.Config.EncoderIntermediateSize * 2,
     FWeights.Config.DecisionIntermediateSize));
-  MaxGate := NativeUInt(Max(FWeights.Config.EncoderIntermediateSize,
+  MaxGateWidth := NativeUInt(Max(FWeights.Config.EncoderIntermediateSize,
     FWeights.Config.DecisionIntermediateSize));
 
   Metal := FWeights.Metal;
-  FTokenIdsBuffer := Metal.CreateBuffer(NativeUInt(NewCap) * SizeOf(Int32));
-  FHiddenBuffer := Metal.CreateBuffer(NativeUInt(NewCap) * Hidden * 2);
-  FNormedBuffer := Metal.CreateBuffer(NativeUInt(NewCap) * Hidden * 2);
-  FQKVBuffer := Metal.CreateBuffer(NativeUInt(NewCap) * Hidden * 3 * 2);
-  FQueryBuffer := Metal.CreateBuffer(NativeUInt(NewCap) * Hidden * 2);
-  FKeyBuffer := Metal.CreateBuffer(NativeUInt(NewCap) * Hidden * 2);
-  FValueBuffer := Metal.CreateBuffer(NativeUInt(NewCap) * Hidden * 2);
-  FAttnOutBuffer := Metal.CreateBuffer(NativeUInt(NewCap) * Hidden * 2);
-  FProjBuffer := Metal.CreateBuffer(NativeUInt(NewCap) * Hidden * 2);
-  FFFNUpBuffer := Metal.CreateBuffer(NativeUInt(NewCap) * MaxUp * 2);
-  FFFNGatedBuffer := Metal.CreateBuffer(NativeUInt(NewCap) * MaxGate * 2);
-  FCapacitySeqLen := NewCap;
+  FTokenIdsBuffer := Metal.CreateBuffer(NativeUInt(NewCapacity) * SizeOf(Int32));
+  FHiddenBuffer := Metal.CreateBuffer(NativeUInt(NewCapacity) * Hidden * 2);
+  FNormedBuffer := Metal.CreateBuffer(NativeUInt(NewCapacity) * Hidden * 2);
+  FQKVBuffer := Metal.CreateBuffer(NativeUInt(NewCapacity) * Hidden * 3 * 2);
+  FQueryBuffer := Metal.CreateBuffer(NativeUInt(NewCapacity) * Hidden * 2);
+  FKeyBuffer := Metal.CreateBuffer(NativeUInt(NewCapacity) * Hidden * 2);
+  FValueBuffer := Metal.CreateBuffer(NativeUInt(NewCapacity) * Hidden * 2);
+  FAttentionOutputBuffer := Metal.CreateBuffer(
+    NativeUInt(NewCapacity) * Hidden * 2);
+  FProjectionBuffer := Metal.CreateBuffer(NativeUInt(NewCapacity) * Hidden * 2);
+  FFFNUpBuffer := Metal.CreateBuffer(NativeUInt(NewCapacity) * MaxUpWidth * 2);
+  FFFNGatedBuffer := Metal.CreateBuffer(
+    NativeUInt(NewCapacity) * MaxGateWidth * 2);
+  FCapacitySequenceLength := NewCapacity;
 end;
 
 procedure TLayaMetalWorkspace.EncodeEmbedAndNorm(
-  const ACmd: TTaktMetalCommandBuffer; const ASeqLen: UInt32);
+  const ACommandBuffer: TTaktMetalCommandBuffer; const ASequenceLength: UInt32);
 var
   Encoder: TTaktMetalComputeEncoder;
-  Params: TEmbedParams;
+  Parameters: TEmbedParameters;
   Metal: TTaktMetalContext;
 begin
   Metal := FWeights.Metal;
-  Params.SeqLen := ASeqLen;
-  Params.Hidden := UInt32(FWeights.Config.HiddenSize);
-  Params.IsQ8 := Ord(FWeights.TokenEmbedding.IsQ8);
-  Params.Epsilon := FWeights.Config.LayerNormEpsilon;
+  Parameters.SequenceLength := ASequenceLength;
+  Parameters.HiddenSize := UInt32(FWeights.Config.HiddenSize);
+  Parameters.IsQ8 := Ord(FWeights.TokenEmbedding.IsQ8);
+  Parameters.Epsilon := FWeights.Config.LayerNormEpsilon;
 
-  Encoder := Metal.BeginComputeEncoder(ACmd);
+  Encoder := Metal.BeginComputeEncoder(ACommandBuffer);
   Metal.SetComputePipeline(Encoder, Metal.EmbedNormPipeline);
   Metal.SetComputeBuffer(Encoder, FTokenIdsBuffer, 0, 0);
   Metal.SetComputeBuffer(Encoder, FWeights.TokenEmbedding.Buffer, 0, 1);
   Metal.SetComputeBuffer(Encoder, FWeights.TokenEmbeddingNorm, 0, 2);
   Metal.SetComputeBuffer(Encoder, FHiddenBuffer, 0, 3);
-  Metal.SetComputeBytes(Encoder, @Params, SizeOf(Params), 4);
-  Metal.DispatchThreadgroups(Encoder, TaktMTLSizeMake(ASeqLen),
+  Metal.SetComputeBytes(Encoder, @Parameters, SizeOf(Parameters), 4);
+  Metal.DispatchThreadgroups(Encoder, TaktMTLSizeMake(ASequenceLength),
     TaktMTLSizeMake(256));
   Metal.EndComputeEncoder(Encoder);
 end;
 
 procedure TLayaMetalWorkspace.EncodeLayerNorm(
-  const ACmd: TTaktMetalCommandBuffer;
+  const ACommandBuffer: TTaktMetalCommandBuffer;
   const AInput, AWeight, ABias, AOutput: TTaktMetalBuffer;
-  const ARows, ACols: UInt32; const AHasBias: Boolean);
+  const ARows, AColumns: UInt32; const AHasBias: Boolean);
 var
   Encoder: TTaktMetalComputeEncoder;
-  Params: TNormParams;
-  BiasBuf: TTaktMetalBuffer;
+  Parameters: TNormParameters;
+  BiasBuffer: TTaktMetalBuffer;
   Metal: TTaktMetalContext;
 begin
   Metal := FWeights.Metal;
-  Params.Rows := ARows;
-  Params.Cols := ACols;
-  Params.HasBias := Ord(AHasBias);
-  Params.Epsilon := FWeights.Config.LayerNormEpsilon;
+  Parameters.Rows := ARows;
+  Parameters.Columns := AColumns;
+  Parameters.HasBias := Ord(AHasBias);
+  Parameters.Epsilon := FWeights.Config.LayerNormEpsilon;
   if AHasBias then
-    BiasBuf := ABias
+    BiasBuffer := ABias
   else
-    BiasBuf := FWeights.DummyBuffer;
+    BiasBuffer := FWeights.DummyBuffer;
 
-  Encoder := Metal.BeginComputeEncoder(ACmd);
+  Encoder := Metal.BeginComputeEncoder(ACommandBuffer);
   Metal.SetComputePipeline(Encoder, Metal.LayerNormPipeline);
   Metal.SetComputeBuffer(Encoder, AInput, 0, 0);
   Metal.SetComputeBuffer(Encoder, AWeight, 0, 1);
-  Metal.SetComputeBuffer(Encoder, BiasBuf, 0, 2);
+  Metal.SetComputeBuffer(Encoder, BiasBuffer, 0, 2);
   Metal.SetComputeBuffer(Encoder, AOutput, 0, 3);
-  Metal.SetComputeBytes(Encoder, @Params, SizeOf(Params), 4);
+  Metal.SetComputeBytes(Encoder, @Parameters, SizeOf(Parameters), 4);
   Metal.DispatchThreadgroups(Encoder, TaktMTLSizeMake(ARows),
     TaktMTLSizeMake(256));
   Metal.EndComputeEncoder(Encoder);
 end;
 
 procedure TLayaMetalWorkspace.EncodeBiasResidualReLU(
-  const ACmd: TTaktMetalCommandBuffer;
+  const ACommandBuffer: TTaktMetalCommandBuffer;
   const ATarget, AResidual, ABias: TTaktMetalBuffer;
-  const ARows, ACols, AMode, AApplyReLU: UInt32);
+  const ARows, AColumns, AMode, AApplyReLU: UInt32);
 var
   Encoder: TTaktMetalComputeEncoder;
-  Params: TBiasParams;
-  ResBuf: TTaktMetalBuffer;
-  BiasBuf: TTaktMetalBuffer;
+  Parameters: TBiasParameters;
+  ResidualBuffer: TTaktMetalBuffer;
+  BiasBuffer: TTaktMetalBuffer;
   Metal: TTaktMetalContext;
 begin
   Metal := FWeights.Metal;
-  Params.Rows := ARows;
-  Params.Cols := ACols;
-  Params.AddResidual := AMode;
-  Params.ApplyReLU := AApplyReLU;
+  Parameters.Rows := ARows;
+  Parameters.Columns := AColumns;
+  Parameters.AddResidual := AMode;
+  Parameters.ApplyReLU := AApplyReLU;
   if AResidual <> nil then
-    ResBuf := AResidual
+    ResidualBuffer := AResidual
   else
-    ResBuf := FWeights.DummyBuffer;
+    ResidualBuffer := FWeights.DummyBuffer;
   if ABias <> nil then
-    BiasBuf := ABias
+    BiasBuffer := ABias
   else
-    BiasBuf := FWeights.DummyBuffer;
+    BiasBuffer := FWeights.DummyBuffer;
 
-  Encoder := Metal.BeginComputeEncoder(ACmd);
-  Metal.SetComputePipeline(Encoder, Metal.BiasResReLUPipeline);
+  Encoder := Metal.BeginComputeEncoder(ACommandBuffer);
+  Metal.SetComputePipeline(Encoder, Metal.BiasResidualReLUPipeline);
   Metal.SetComputeBuffer(Encoder, ATarget, 0, 0);
-  Metal.SetComputeBuffer(Encoder, ResBuf, 0, 1);
-  Metal.SetComputeBuffer(Encoder, BiasBuf, 0, 2);
-  Metal.SetComputeBytes(Encoder, @Params, SizeOf(Params), 3);
-  Metal.DispatchThreads(Encoder, TaktMTLSizeMake(NativeUInt(ARows) * ACols),
+  Metal.SetComputeBuffer(Encoder, ResidualBuffer, 0, 1);
+  Metal.SetComputeBuffer(Encoder, BiasBuffer, 0, 2);
+  Metal.SetComputeBytes(Encoder, @Parameters, SizeOf(Parameters), 3);
+  Metal.DispatchThreads(Encoder, TaktMTLSizeMake(NativeUInt(ARows) * AColumns),
     TaktMTLSizeMake(256));
   Metal.EndComputeEncoder(Encoder);
 end;
 
 procedure TLayaMetalWorkspace.EncodeSplitQKVAndAttention(
-  const ACmd: TTaktMetalCommandBuffer; const ABias: TTaktMetalBuffer;
+  const ACommandBuffer: TTaktMetalCommandBuffer; const ABias: TTaktMetalBuffer;
   const AHasBias, AApplyRoPE: Boolean; const ARoPETheta: Single;
-  const AWindowHalf, ASeqLen: UInt32);
+  const AWindowHalfWidth, ASequenceLength: UInt32);
 var
   Encoder: TTaktMetalComputeEncoder;
-  RoPEParams: TRoPEParams;
-  AttnParams: TAttnParams;
-  BiasBuf: TTaktMetalBuffer;
+  RoPEParameters: TRoPEParameters;
+  AttentionParameters: TAttentionParameters;
+  BiasBuffer: TTaktMetalBuffer;
   Metal: TTaktMetalContext;
-  HeadDim: UInt32;
-  NumHeads: UInt32;
+  HeadDimension: UInt32;
+  HeadCount: UInt32;
 begin
   Metal := FWeights.Metal;
-  HeadDim := UInt32(FWeights.Config.HeadDimension);
-  NumHeads := UInt32(FWeights.Config.HeadCount);
+  HeadDimension := UInt32(FWeights.Config.HeadDimension);
+  HeadCount := UInt32(FWeights.Config.HeadCount);
   if AHasBias then
-    BiasBuf := ABias
+    BiasBuffer := ABias
   else
-    BiasBuf := FWeights.DummyBuffer;
+    BiasBuffer := FWeights.DummyBuffer;
 
-  RoPEParams.SeqLen := ASeqLen;
-  RoPEParams.NumHeads := NumHeads;
-  RoPEParams.HeadDim := HeadDim;
-  RoPEParams.HasBias := Ord(AHasBias);
-  RoPEParams.ApplyRoPE := Ord(AApplyRoPE);
-  RoPEParams.RoPETheta := ARoPETheta;
+  RoPEParameters.SequenceLength := ASequenceLength;
+  RoPEParameters.HeadCount := HeadCount;
+  RoPEParameters.HeadDimension := HeadDimension;
+  RoPEParameters.HasBias := Ord(AHasBias);
+  RoPEParameters.ApplyRoPE := Ord(AApplyRoPE);
+  RoPEParameters.RoPETheta := ARoPETheta;
 
-  Encoder := Metal.BeginComputeEncoder(ACmd);
+  Encoder := Metal.BeginComputeEncoder(ACommandBuffer);
   Metal.SetComputePipeline(Encoder, Metal.SplitQKVRoPEPipeline);
   Metal.SetComputeBuffer(Encoder, FQKVBuffer, 0, 0);
-  Metal.SetComputeBuffer(Encoder, BiasBuf, 0, 1);
+  Metal.SetComputeBuffer(Encoder, BiasBuffer, 0, 1);
   Metal.SetComputeBuffer(Encoder, FQueryBuffer, 0, 2);
   Metal.SetComputeBuffer(Encoder, FKeyBuffer, 0, 3);
   Metal.SetComputeBuffer(Encoder, FValueBuffer, 0, 4);
-  Metal.SetComputeBytes(Encoder, @RoPEParams, SizeOf(RoPEParams), 5);
+  Metal.SetComputeBytes(Encoder, @RoPEParameters, SizeOf(RoPEParameters), 5);
   Metal.DispatchThreads(Encoder,
-    TaktMTLSizeMake(HeadDim div 2, NumHeads, ASeqLen),
-    TaktMTLSizeMake(Min(UInt32(32), HeadDim div 2), 1, 1));
+    TaktMTLSizeMake(HeadDimension div 2, HeadCount, ASequenceLength),
+    TaktMTLSizeMake(Min(UInt32(32), HeadDimension div 2), 1, 1));
   Metal.EndComputeEncoder(Encoder);
 
-  AttnParams.SeqLen := ASeqLen;
-  AttnParams.NumHeads := NumHeads;
-  AttnParams.HeadDim := HeadDim;
-  AttnParams.WindowHalf := AWindowHalf;
-  AttnParams.Scale := 1.0 / Sqrt(Double(HeadDim));
+  AttentionParameters.SequenceLength := ASequenceLength;
+  AttentionParameters.HeadCount := HeadCount;
+  AttentionParameters.HeadDimension := HeadDimension;
+  AttentionParameters.WindowHalfWidth := AWindowHalfWidth;
+  AttentionParameters.Scale := 1.0 / Sqrt(Double(HeadDimension));
 
-  Encoder := Metal.BeginComputeEncoder(ACmd);
-  Metal.SetComputePipeline(Encoder, Metal.FlashAttentionPipeline);
+  Encoder := Metal.BeginComputeEncoder(ACommandBuffer);
+  Metal.SetComputePipeline(Encoder, Metal.OnlineAttentionPipeline);
   Metal.SetComputeBuffer(Encoder, FQueryBuffer, 0, 0);
   Metal.SetComputeBuffer(Encoder, FKeyBuffer, 0, 1);
   Metal.SetComputeBuffer(Encoder, FValueBuffer, 0, 2);
-  Metal.SetComputeBuffer(Encoder, FAttnOutBuffer, 0, 3);
-  Metal.SetComputeBytes(Encoder, @AttnParams, SizeOf(AttnParams), 4);
-  Metal.DispatchThreadgroups(Encoder, TaktMTLSizeMake(ASeqLen, NumHeads, 1),
-    TaktMTLSizeMake(64, 1, 1));
+  Metal.SetComputeBuffer(Encoder, FAttentionOutputBuffer, 0, 3);
+  Metal.SetComputeBytes(Encoder, @AttentionParameters,
+    SizeOf(AttentionParameters), 4);
+  Metal.DispatchThreadgroups(Encoder,
+    TaktMTLSizeMake(ASequenceLength, HeadCount, 1),
+    TaktMTLSizeMake(LAYA_METAL_MAX_HEAD_DIMENSION, 1, 1));
   Metal.EndComputeEncoder(Encoder);
 end;
 
-procedure TLayaMetalWorkspace.EncodeGeGLU(const ACmd: TTaktMetalCommandBuffer;
-  const ASeqLen, AInterSize: UInt32);
+procedure TLayaMetalWorkspace.EncodeGeGLU(
+  const ACommandBuffer: TTaktMetalCommandBuffer;
+  const ASequenceLength, AIntermediateSize: UInt32);
 var
   Encoder: TTaktMetalComputeEncoder;
-  Params: TGeGLUParams;
+  Parameters: TGeGLUParameters;
   Metal: TTaktMetalContext;
 begin
   Metal := FWeights.Metal;
-  Params.Rows := ASeqLen;
-  Params.Inter := AInterSize;
-  Encoder := Metal.BeginComputeEncoder(ACmd);
+  Parameters.Rows := ASequenceLength;
+  Parameters.IntermediateSize := AIntermediateSize;
+  Encoder := Metal.BeginComputeEncoder(ACommandBuffer);
   Metal.SetComputePipeline(Encoder, Metal.GeGLUPipeline);
   Metal.SetComputeBuffer(Encoder, FFFNUpBuffer, 0, 0);
   Metal.SetComputeBuffer(Encoder, FFFNGatedBuffer, 0, 1);
-  Metal.SetComputeBytes(Encoder, @Params, SizeOf(Params), 2);
-  Metal.DispatchThreads(Encoder, TaktMTLSizeMake(AInterSize, ASeqLen, 1),
+  Metal.SetComputeBytes(Encoder, @Parameters, SizeOf(Parameters), 2);
+  Metal.DispatchThreads(Encoder,
+    TaktMTLSizeMake(AIntermediateSize, ASequenceLength, 1),
     TaktMTLSizeMake(64, 1, 1));
   Metal.EndComputeEncoder(Encoder);
 end;
 
 procedure TLayaMetalWorkspace.EncodeEncoderLayer(
-  const ACmd: TTaktMetalCommandBuffer; const ALayerIndex: Integer;
-  const ASeqLen: UInt32);
+  const ACommandBuffer: TTaktMetalCommandBuffer; const ALayerIndex: Integer;
+  const ASequenceLength: UInt32);
 var
   Layer: TMetalEncoderLayer;
   Config: TLayaConfig;
   Metal: TTaktMetalContext;
   Hidden: UInt32;
-  Inter: UInt32;
+  IntermediateSize: UInt32;
   QKVInput: TTaktMetalBuffer;
-  IsLocal: Boolean;
-  RoPETheta: Single;
-  WindowHalf: UInt32;
+  RoPETheta: Double;
+  WindowHalfWidth: Integer;
 begin
   Layer := FWeights.EncoderLayer(ALayerIndex);
   Config := FWeights.Config;
   Metal := FWeights.Metal;
   Hidden := UInt32(Config.HiddenSize);
-  Inter := UInt32(Config.EncoderIntermediateSize);
+  IntermediateSize := UInt32(Config.EncoderIntermediateSize);
 
   if Layer.HasAttentionNorm then
   begin
-    EncodeLayerNorm(ACmd, FHiddenBuffer, Layer.AttentionNorm, nil,
-      FNormedBuffer, ASeqLen, Hidden, False);
+    EncodeLayerNorm(ACommandBuffer, FHiddenBuffer, Layer.AttentionNorm, nil,
+      FNormedBuffer, ASequenceLength, Hidden, False);
     QKVInput := FNormedBuffer;
   end
   else
     QKVInput := FHiddenBuffer;
 
-  Metal.EncodeLinearF16OrQ8(ACmd, QKVInput, Layer.AttentionQKV.Buffer,
-    Layer.AttentionQKV.IsQ8, FWeightScratchF16, FQKVBuffer, ASeqLen, Hidden,
-    3 * Hidden);
+  Metal.EncodeLinearF16OrQ8(ACommandBuffer, QKVInput, Layer.AttentionQKV.Buffer,
+    Layer.AttentionQKV.IsQ8, FWeightScratchF16, FQKVBuffer, ASequenceLength,
+    Hidden, 3 * Hidden);
 
-  IsLocal := TaktLayaIsLocalLayer(Config, ALayerIndex);
-  if IsLocal then
-  begin
-    RoPETheta := Single(Config.LocalRoPETheta);
-    WindowHalf := UInt32(Config.SlidingWindow div 2);
-  end
-  else
-  begin
-    RoPETheta := Single(Config.GlobalRoPETheta);
-    WindowHalf := 0;
-  end;
+  TaktLayaLayerAttentionParameters(Config, ALayerIndex, RoPETheta,
+    WindowHalfWidth);
 
-  EncodeSplitQKVAndAttention(ACmd, nil, False, True, RoPETheta, WindowHalf,
-    ASeqLen);
+  EncodeSplitQKVAndAttention(ACommandBuffer, nil, False, True,
+    Single(RoPETheta), UInt32(WindowHalfWidth), ASequenceLength);
 
-  Metal.EncodeLinearF16OrQ8(ACmd, FAttnOutBuffer, Layer.AttentionOutput.Buffer,
-    Layer.AttentionOutput.IsQ8, FWeightScratchF16, FProjBuffer, ASeqLen, Hidden,
-    Hidden);
-  EncodeBiasResidualReLU(ACmd, FHiddenBuffer, FProjBuffer, nil, ASeqLen, Hidden,
-    1, 0);
+  Metal.EncodeLinearF16OrQ8(ACommandBuffer, FAttentionOutputBuffer,
+    Layer.AttentionOutput.Buffer, Layer.AttentionOutput.IsQ8,
+    FWeightScratchF16, FProjectionBuffer, ASequenceLength, Hidden, Hidden);
+  EncodeBiasResidualReLU(ACommandBuffer, FHiddenBuffer, FProjectionBuffer, nil,
+    ASequenceLength, Hidden, 1, 0);
 
-  EncodeLayerNorm(ACmd, FHiddenBuffer, Layer.FFNNorm, nil, FNormedBuffer,
-    ASeqLen, Hidden, False);
-  Metal.EncodeLinearF16OrQ8(ACmd, FNormedBuffer, Layer.FFNUp.Buffer,
-    Layer.FFNUp.IsQ8, FWeightScratchF16, FFFNUpBuffer, ASeqLen, Hidden,
-    2 * Inter);
-  EncodeGeGLU(ACmd, ASeqLen, Inter);
-  Metal.EncodeLinearF16OrQ8(ACmd, FFFNGatedBuffer, Layer.FFNDown.Buffer,
-    Layer.FFNDown.IsQ8, FWeightScratchF16, FProjBuffer, ASeqLen, Inter, Hidden);
-  EncodeBiasResidualReLU(ACmd, FHiddenBuffer, FProjBuffer, nil, ASeqLen, Hidden,
-    1, 0);
+  EncodeLayerNorm(ACommandBuffer, FHiddenBuffer, Layer.FFNNorm, nil,
+    FNormedBuffer, ASequenceLength, Hidden, False);
+  Metal.EncodeLinearF16OrQ8(ACommandBuffer, FNormedBuffer, Layer.FFNUp.Buffer,
+    Layer.FFNUp.IsQ8, FWeightScratchF16, FFFNUpBuffer, ASequenceLength, Hidden,
+    2 * IntermediateSize);
+  EncodeGeGLU(ACommandBuffer, ASequenceLength, IntermediateSize);
+  Metal.EncodeLinearF16OrQ8(ACommandBuffer, FFFNGatedBuffer,
+    Layer.FFNDown.Buffer, Layer.FFNDown.IsQ8, FWeightScratchF16,
+    FProjectionBuffer, ASequenceLength, IntermediateSize, Hidden);
+  EncodeBiasResidualReLU(ACommandBuffer, FHiddenBuffer, FProjectionBuffer, nil,
+    ASequenceLength, Hidden, 1, 0);
 end;
 
 procedure TLayaMetalWorkspace.EncodeDecisionLayer(
-  const ACmd: TTaktMetalCommandBuffer; const ALayerIndex: Integer;
-  const ASeqLen: UInt32);
+  const ACommandBuffer: TTaktMetalCommandBuffer; const ALayerIndex: Integer;
+  const ASequenceLength: UInt32);
 var
   Layer: TMetalDecisionLayer;
   Config: TLayaConfig;
   Metal: TTaktMetalContext;
   Hidden: UInt32;
-  Inter: UInt32;
+  IntermediateSize: UInt32;
 begin
   Layer := FWeights.DecisionLayer(ALayerIndex);
   Config := FWeights.Config;
   Metal := FWeights.Metal;
   Hidden := UInt32(Config.HiddenSize);
-  Inter := UInt32(Config.DecisionIntermediateSize);
+  IntermediateSize := UInt32(Config.DecisionIntermediateSize);
 
-  EncodeLayerNorm(ACmd, FHiddenBuffer, Layer.AttentionNorm,
-    Layer.AttentionNormBias, FNormedBuffer, ASeqLen, Hidden, True);
+  EncodeLayerNorm(ACommandBuffer, FHiddenBuffer, Layer.AttentionNorm,
+    Layer.AttentionNormBias, FNormedBuffer, ASequenceLength, Hidden, True);
 
-  Metal.EncodeLinearF16OrQ8(ACmd, FNormedBuffer, Layer.AttentionQKV.Buffer,
-    Layer.AttentionQKV.IsQ8, FWeightScratchF16, FQKVBuffer, ASeqLen, Hidden,
-    3 * Hidden);
+  Metal.EncodeLinearF16OrQ8(ACommandBuffer, FNormedBuffer,
+    Layer.AttentionQKV.Buffer, Layer.AttentionQKV.IsQ8, FWeightScratchF16,
+    FQKVBuffer, ASequenceLength, Hidden, 3 * Hidden);
 
-  EncodeSplitQKVAndAttention(ACmd, Layer.AttentionQKVBias, True, False, 1.0, 0,
-    ASeqLen);
+  EncodeSplitQKVAndAttention(ACommandBuffer, Layer.AttentionQKVBias, True,
+    False, 1.0, 0, ASequenceLength);
 
-  Metal.EncodeLinearF16OrQ8(ACmd, FAttnOutBuffer, Layer.AttentionOutput.Buffer,
-    Layer.AttentionOutput.IsQ8, FWeightScratchF16, FProjBuffer, ASeqLen, Hidden,
-    Hidden);
-  EncodeBiasResidualReLU(ACmd, FHiddenBuffer, FProjBuffer,
-    Layer.AttentionOutputBias, ASeqLen, Hidden, 2, 0);
+  Metal.EncodeLinearF16OrQ8(ACommandBuffer, FAttentionOutputBuffer,
+    Layer.AttentionOutput.Buffer, Layer.AttentionOutput.IsQ8,
+    FWeightScratchF16, FProjectionBuffer, ASequenceLength, Hidden, Hidden);
+  EncodeBiasResidualReLU(ACommandBuffer, FHiddenBuffer, FProjectionBuffer,
+    Layer.AttentionOutputBias, ASequenceLength, Hidden, 2, 0);
 
-  EncodeLayerNorm(ACmd, FHiddenBuffer, Layer.FFNNorm, Layer.FFNNormBias,
-    FNormedBuffer, ASeqLen, Hidden, True);
-  Metal.EncodeLinearF16OrQ8(ACmd, FNormedBuffer, Layer.FFNUp.Buffer,
-    Layer.FFNUp.IsQ8, FWeightScratchF16, FFFNUpBuffer, ASeqLen, Hidden, Inter);
-  EncodeBiasResidualReLU(ACmd, FFFNUpBuffer, nil, Layer.FFNUpBias, ASeqLen,
-    Inter, 3, 1);
-  Metal.EncodeLinearF16OrQ8(ACmd, FFFNUpBuffer, Layer.FFNDown.Buffer,
-    Layer.FFNDown.IsQ8, FWeightScratchF16, FProjBuffer, ASeqLen, Inter, Hidden);
-  EncodeBiasResidualReLU(ACmd, FHiddenBuffer, FProjBuffer, Layer.FFNDownBias,
-    ASeqLen, Hidden, 2, 0);
+  EncodeLayerNorm(ACommandBuffer, FHiddenBuffer, Layer.FFNNorm,
+    Layer.FFNNormBias, FNormedBuffer, ASequenceLength, Hidden, True);
+  Metal.EncodeLinearF16OrQ8(ACommandBuffer, FNormedBuffer, Layer.FFNUp.Buffer,
+    Layer.FFNUp.IsQ8, FWeightScratchF16, FFFNUpBuffer, ASequenceLength, Hidden,
+    IntermediateSize);
+  EncodeBiasResidualReLU(ACommandBuffer, FFFNUpBuffer, nil, Layer.FFNUpBias,
+    ASequenceLength, IntermediateSize, 3, 1);
+  Metal.EncodeLinearF16OrQ8(ACommandBuffer, FFFNUpBuffer, Layer.FFNDown.Buffer,
+    Layer.FFNDown.IsQ8, FWeightScratchF16, FProjectionBuffer, ASequenceLength,
+    IntermediateSize, Hidden);
+  EncodeBiasResidualReLU(ACommandBuffer, FHiddenBuffer, FProjectionBuffer,
+    Layer.FFNDownBias, ASequenceLength, Hidden, 2, 0);
 end;
 
 function TLayaMetalWorkspace.RunForward(
   const AEncoded: TLayaEncodedQuestion): TDoubleArray;
 var
-  SeqLen: Integer;
+  SequenceLength: Integer;
   Hidden: Integer;
   Pool: Pointer;
-  Cmd: TTaktMetalCommandBuffer;
+  CommandBuffer: TTaktMetalCommandBuffer;
   LayerIndex: Integer;
-  TokenPtr: PInt32;
-  HiddenHalfPtr: PUInt16;
+  TokenPointer: PInt32;
+  HiddenHalfPointer: PUInt16;
   MarkerHidden: TSingleArray;
   MarkerIndex: Integer;
-  MarkerPos: Integer;
-  Col: Integer;
+  MarkerPosition: Integer;
+  ColumnIndex: Integer;
 begin
-  SeqLen := Length(AEncoded.Tokens);
+  TaktValidateLayaInput(FWeights.Config, AEncoded);
+  SequenceLength := Length(AEncoded.Tokens);
   Hidden := FWeights.Config.HiddenSize;
-  if SeqLen = 0 then
-    raise Exception.Create('Cannot run Metal forward pass on empty sequence');
 
-  EnsureCapacity(SeqLen);
-  TokenPtr := PInt32(FWeights.Metal.BufferContents(FTokenIdsBuffer));
-  Move(AEncoded.Tokens[0], TokenPtr^, SeqLen * SizeOf(Int32));
+  EnsureCapacity(SequenceLength);
+  TokenPointer := PInt32(FWeights.Metal.BufferContents(FTokenIdsBuffer));
+  Move(AEncoded.Tokens[0], TokenPointer^, SequenceLength * SizeOf(Int32));
 
   Pool := FWeights.Metal.BeginAutoreleasePool;
   try
-    Cmd := FWeights.Metal.BeginCommandBuffer;
+    CommandBuffer := FWeights.Metal.BeginCommandBuffer;
 
-    EncodeEmbedAndNorm(Cmd, UInt32(SeqLen));
+    EncodeEmbedAndNorm(CommandBuffer, UInt32(SequenceLength));
     for LayerIndex := 0 to FWeights.Config.EncoderLayerCount - 1 do
-      EncodeEncoderLayer(Cmd, LayerIndex, UInt32(SeqLen));
+      EncodeEncoderLayer(CommandBuffer, LayerIndex, UInt32(SequenceLength));
 
-    EncodeLayerNorm(Cmd, FHiddenBuffer, FWeights.OutputNorm, nil, FHiddenBuffer,
-      UInt32(SeqLen), UInt32(Hidden), False);
-    EncodeBiasResidualReLU(Cmd, FHiddenBuffer, nil,
-      FWeights.TokenTypeBuffer(AEncoded.QuestionTypeIndex), UInt32(SeqLen),
-      UInt32(Hidden), 3, 0);
+    EncodeLayerNorm(CommandBuffer, FHiddenBuffer, FWeights.OutputNorm, nil,
+      FHiddenBuffer, UInt32(SequenceLength), UInt32(Hidden), False);
+    EncodeBiasResidualReLU(CommandBuffer, FHiddenBuffer, nil,
+      FWeights.TokenTypeBuffer(AEncoded.QuestionTypeIndex),
+      UInt32(SequenceLength), UInt32(Hidden), 3, 0);
 
     for LayerIndex := 0 to FWeights.Config.DecisionLayerCount - 1 do
-      EncodeDecisionLayer(Cmd, LayerIndex, UInt32(SeqLen));
+      EncodeDecisionLayer(CommandBuffer, LayerIndex, UInt32(SequenceLength));
 
-    FWeights.Metal.CommitAndWait(Cmd);
+    FWeights.Metal.CommitAndWait(CommandBuffer);
   finally
     FWeights.Metal.EndAutoreleasePool(Pool);
   end;
 
-  HiddenHalfPtr := PUInt16(FWeights.Metal.BufferContents(FHiddenBuffer));
+  HiddenHalfPointer := PUInt16(FWeights.Metal.BufferContents(FHiddenBuffer));
   SetLength(MarkerHidden, Length(AEncoded.MarkerPositions) * Hidden);
   for MarkerIndex := 0 to High(AEncoded.MarkerPositions) do
   begin
-    MarkerPos := AEncoded.MarkerPositions[MarkerIndex];
-    for Col := 0 to Hidden - 1 do
-      MarkerHidden[MarkerIndex * Hidden + Col] :=
-        TaktHalfToSingle(HiddenHalfPtr[MarkerPos * Hidden + Col]);
+    MarkerPosition := AEncoded.MarkerPositions[MarkerIndex];
+    for ColumnIndex := 0 to Hidden - 1 do
+      MarkerHidden[MarkerIndex * Hidden + ColumnIndex] :=
+        TaktHalfToSingle(HiddenHalfPointer[MarkerPosition * Hidden + ColumnIndex]);
   end;
 
   Result := TaktScoreLayaMarkersCPU(FWeights.Scorer, MarkerHidden,

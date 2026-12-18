@@ -14,6 +14,40 @@ lwpt build
 lwpt test
 ```
 
+## CLI usage
+
+Fetch the verified `Laya-Q8_0.gguf` checkpoint (SHA-256 checked before saving to `~/.cache/takt/`):
+
+```sh
+./build/takt fetch
+./build/takt info
+./build/takt bench --runs 20
+```
+
+Run a decision from stdin (or pass `--reference` to test without downloading weights):
+
+```sh
+printf '%s\n' '{"state":"Invoice #4421 EUR 420.00","questions":{"bucket":{"type":"choice","instructions":"Pick folder","criteria":{"finance":"Invoices and tax receipts","code":"Source code"}}}}' \
+  | ./build/takt decide --stdin
+```
+
+Verify a local model file's SHA-256 digest:
+
+```sh
+./build/takt verify ~/.cache/takt/Laya-Q8_0.gguf
+```
+
+## Upstream numerical parity check
+
+When `llama-server` (with `/v1/systemone`) is running against the same `Laya-Q8_0.gguf` file:
+
+```sh
+python3 tests/parity-llama-server.py \
+  --takt ./build/takt \
+  --model ~/.cache/takt/Laya-Q8_0.gguf \
+  --endpoint http://127.0.0.1:8080/v1/systemone
+```
+
 ## Verification gates
 
 ```sh

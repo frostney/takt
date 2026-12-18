@@ -7,7 +7,6 @@ interface
 uses
   Takt.CPU.Math,
   Takt.Engine,
-  Takt.GGUF,
   Takt.Laya.Prompt,
   Takt.Laya.Weights;
 
@@ -69,25 +68,24 @@ var
   Config: TLayaConfig;
   Layer: TLayaEncoderLayerCPU;
   HiddenSize: Integer;
-  InterSize: Integer;
+  IntermediateSize: Integer;
   Normed: TSingleArray;
   QKV: TSingleArray;
   Query: TSingleArray;
   Key: TSingleArray;
   Value: TSingleArray;
-  AttentionOut: TSingleArray;
+  AttentionOutput: TSingleArray;
   Projected: TSingleArray;
   FFNUp: TSingleArray;
   FFNGated: TSingleArray;
   FFNDown: TSingleArray;
-  IsLocal: Boolean;
   RoPETheta: Double;
   WindowHalfWidth: Integer;
 begin
   Config := AWeights.Config;
   Layer := AWeights.EncoderLayers[ALayerIndex];
   HiddenSize := Config.HiddenSize;
-  InterSize := Config.EncoderIntermediateSize;
+  IntermediateSize := Config.EncoderIntermediateSize;
 
   SetLength(Normed, ASequenceLength * HiddenSize);
   if Layer.HasAttentionNorm then
@@ -101,45 +99,36 @@ begin
     ASequenceLength, HiddenSize, 3 * HiddenSize);
   SplitFusedQKV(QKV, ASequenceLength, HiddenSize, Query, Key, Value);
 
-  IsLocal := TaktLayaIsLocalLayer(Config, ALayerIndex);
-  if IsLocal then
-  begin
-    RoPETheta := Config.LocalRoPETheta;
-    WindowHalfWidth := Config.SlidingWindow div 2;
-  end
-  else
-  begin
-    RoPETheta := Config.GlobalRoPETheta;
-    WindowHalfWidth := 0;
-  end;
+  TaktLayaLayerAttentionParameters(Config, ALayerIndex, RoPETheta,
+    WindowHalfWidth);
 
   TaktCPUApplyRoPE(@Query[0], ASequenceLength, Config.HeadCount,
     Config.HeadDimension, RoPETheta);
   TaktCPUApplyRoPE(@Key[0], ASequenceLength, Config.HeadCount,
     Config.HeadDimension, RoPETheta);
 
-  SetLength(AttentionOut, ASequenceLength * HiddenSize);
-  TaktCPUAttention(@Query[0], @Key[0], @Value[0], @AttentionOut[0],
+  SetLength(AttentionOutput, ASequenceLength * HiddenSize);
+  TaktCPUAttention(@Query[0], @Key[0], @Value[0], @AttentionOutput[0],
     ASequenceLength, Config.HeadCount, Config.HeadDimension, WindowHalfWidth);
 
   SetLength(Projected, ASequenceLength * HiddenSize);
-  TaktCPUMatMul(@AttentionOut[0], @Layer.AttentionOutputWeight[0],
+  TaktCPUMatMul(@AttentionOutput[0], @Layer.AttentionOutputWeight[0],
     @Projected[0], ASequenceLength, HiddenSize, HiddenSize);
   AddVectorInPlace(@AHidden[0], @Projected[0], Length(AHidden));
 
   TaktCPULayerNorm(@AHidden[0], @Layer.FFNNormWeight[0], nil, @Normed[0],
     ASequenceLength, HiddenSize, Config.LayerNormEpsilon);
 
-  SetLength(FFNUp, ASequenceLength * 2 * InterSize);
+  SetLength(FFNUp, ASequenceLength * 2 * IntermediateSize);
   TaktCPUMatMul(@Normed[0], @Layer.FFNUpWeight[0], @FFNUp[0], ASequenceLength,
-    HiddenSize, 2 * InterSize);
+    HiddenSize, 2 * IntermediateSize);
 
-  SetLength(FFNGated, ASequenceLength * InterSize);
-  TaktCPUGeGLU(@FFNUp[0], @FFNGated[0], ASequenceLength, InterSize);
+  SetLength(FFNGated, ASequenceLength * IntermediateSize);
+  TaktCPUGeGLU(@FFNUp[0], @FFNGated[0], ASequenceLength, IntermediateSize);
 
   SetLength(FFNDown, ASequenceLength * HiddenSize);
   TaktCPUMatMul(@FFNGated[0], @Layer.FFNDownWeight[0], @FFNDown[0],
-    ASequenceLength, InterSize, HiddenSize);
+    ASequenceLength, IntermediateSize, HiddenSize);
   AddVectorInPlace(@AHidden[0], @FFNDown[0], Length(AHidden));
 end;
 
@@ -149,13 +138,13 @@ var
   Config: TLayaConfig;
   Layer: TLayaDecisionLayerCPU;
   HiddenSize: Integer;
-  InterSize: Integer;
+  IntermediateSize: Integer;
   Normed: TSingleArray;
   QKV: TSingleArray;
   Query: TSingleArray;
   Key: TSingleArray;
   Value: TSingleArray;
-  AttentionOut: TSingleArray;
+  AttentionOutput: TSingleArray;
   Projected: TSingleArray;
   FFNUp: TSingleArray;
   FFNDown: TSingleArray;
@@ -163,7 +152,7 @@ begin
   Config := AWeights.Config;
   Layer := AWeights.DecisionLayers[ALayerIndex];
   HiddenSize := Config.HiddenSize;
-  InterSize := Config.DecisionIntermediateSize;
+  IntermediateSize := Config.DecisionIntermediateSize;
 
   SetLength(Normed, ASequenceLength * HiddenSize);
   TaktCPULayerNorm(@AHidden[0], @Layer.AttentionNormWeight[0],
@@ -178,12 +167,12 @@ begin
   SplitFusedQKV(QKV, ASequenceLength, HiddenSize, Query, Key, Value);
 
   // Decision head blocks use full bidirectional attention with NO RoPE.
-  SetLength(AttentionOut, ASequenceLength * HiddenSize);
-  TaktCPUAttention(@Query[0], @Key[0], @Value[0], @AttentionOut[0],
+  SetLength(AttentionOutput, ASequenceLength * HiddenSize);
+  TaktCPUAttention(@Query[0], @Key[0], @Value[0], @AttentionOutput[0],
     ASequenceLength, Config.HeadCount, Config.HeadDimension, 0);
 
   SetLength(Projected, ASequenceLength * HiddenSize);
-  TaktCPUMatMul(@AttentionOut[0], @Layer.AttentionOutputWeight[0],
+  TaktCPUMatMul(@AttentionOutput[0], @Layer.AttentionOutputWeight[0],
     @Projected[0], ASequenceLength, HiddenSize, HiddenSize);
   TaktCPUAddBias(@Projected[0], @Layer.AttentionOutputBias[0], ASequenceLength,
     HiddenSize);
@@ -193,15 +182,16 @@ begin
     @Layer.FFNNormBias[0], @Normed[0], ASequenceLength, HiddenSize,
     Config.LayerNormEpsilon);
 
-  SetLength(FFNUp, ASequenceLength * InterSize);
+  SetLength(FFNUp, ASequenceLength * IntermediateSize);
   TaktCPUMatMul(@Normed[0], @Layer.FFNUpWeight[0], @FFNUp[0], ASequenceLength,
-    HiddenSize, InterSize);
-  TaktCPUAddBias(@FFNUp[0], @Layer.FFNUpBias[0], ASequenceLength, InterSize);
+    HiddenSize, IntermediateSize);
+  TaktCPUAddBias(@FFNUp[0], @Layer.FFNUpBias[0], ASequenceLength,
+    IntermediateSize);
   ApplyReLUInPlace(@FFNUp[0], Length(FFNUp));
 
   SetLength(FFNDown, ASequenceLength * HiddenSize);
   TaktCPUMatMul(@FFNUp[0], @Layer.FFNDownWeight[0], @FFNDown[0],
-    ASequenceLength, InterSize, HiddenSize);
+    ASequenceLength, IntermediateSize, HiddenSize);
   TaktCPUAddBias(@FFNDown[0], @Layer.FFNDownBias[0], ASequenceLength,
     HiddenSize);
   AddVectorInPlace(@AHidden[0], @FFNDown[0], Length(AHidden));
@@ -212,10 +202,11 @@ function TaktScoreLayaMarkersCPU(const AScorer: TLayaScorerWeights;
   const AEpsilon: Single): TDoubleArray;
 var
   Normed: TSingleArray;
-  HiddenOut: TSingleArray;
+  HiddenOutput: TSingleArray;
   LogitsSingle: TSingleArray;
   I: Integer;
 begin
+  Result := nil;
   SetLength(Result, AMarkerCount);
   if AMarkerCount = 0 then
     Exit;
@@ -224,16 +215,16 @@ begin
   TaktCPULayerNorm(@AMarkerHidden[0], @AScorer.NormWeight[0],
     @AScorer.NormBias[0], @Normed[0], AMarkerCount, AHiddenSize, AEpsilon);
 
-  SetLength(HiddenOut, AMarkerCount * AHiddenSize);
-  TaktCPUMatMul(@Normed[0], @AScorer.HiddenWeight[0], @HiddenOut[0],
+  SetLength(HiddenOutput, AMarkerCount * AHiddenSize);
+  TaktCPUMatMul(@Normed[0], @AScorer.HiddenWeight[0], @HiddenOutput[0],
     AMarkerCount, AHiddenSize, AHiddenSize);
-  TaktCPUAddBias(@HiddenOut[0], @AScorer.HiddenBias[0], AMarkerCount,
+  TaktCPUAddBias(@HiddenOutput[0], @AScorer.HiddenBias[0], AMarkerCount,
     AHiddenSize);
-  for I := 0 to High(HiddenOut) do
-    HiddenOut[I] := TaktCPUGELUPrecise(HiddenOut[I]);
+  for I := 0 to High(HiddenOutput) do
+    HiddenOutput[I] := TaktCPUGELUPrecise(HiddenOutput[I]);
 
   SetLength(LogitsSingle, AMarkerCount);
-  TaktCPUMatMul(@HiddenOut[0], @AScorer.OutputWeight[0], @LogitsSingle[0],
+  TaktCPUMatMul(@HiddenOutput[0], @AScorer.OutputWeight[0], @LogitsSingle[0],
     AMarkerCount, AHiddenSize, 1);
   TaktCPUAddBias(@LogitsSingle[0], @AScorer.OutputBias[0], AMarkerCount, 1);
 
@@ -255,20 +246,17 @@ var
   LayerIndex: Integer;
   TypeOffset: Integer;
   MarkerIndex: Integer;
-  MarkerPos: Integer;
+  MarkerPosition: Integer;
 begin
   Config := AWeights.Config;
+  TaktValidateLayaInput(Config, AEncoded);
   SequenceLength := Length(AEncoded.Tokens);
   HiddenSize := Config.HiddenSize;
-  if SequenceLength = 0 then
-    raise Exception.Create('Cannot run Laya forward pass on empty sequence');
 
   SetLength(Hidden, SequenceLength * HiddenSize);
   for TokenIndex := 0 to SequenceLength - 1 do
   begin
     TokenId := AEncoded.Tokens[TokenIndex];
-    if (TokenId < 0) or (TokenId >= Config.VocabSize) then
-      raise Exception.CreateFmt('Token id %d out of vocab range', [TokenId]);
     Move(AWeights.TokenEmbedding[TokenId * HiddenSize],
       Hidden[TokenIndex * HiddenSize], HiddenSize * SizeOf(Single));
   end;
@@ -298,10 +286,8 @@ begin
   SetLength(MarkerHidden, Length(AEncoded.MarkerPositions) * HiddenSize);
   for MarkerIndex := 0 to High(AEncoded.MarkerPositions) do
   begin
-    MarkerPos := AEncoded.MarkerPositions[MarkerIndex];
-    if (MarkerPos < 0) or (MarkerPos >= SequenceLength) then
-      raise Exception.Create('Marker position out of sequence bounds');
-    Move(Hidden[MarkerPos * HiddenSize],
+    MarkerPosition := AEncoded.MarkerPositions[MarkerIndex];
+    Move(Hidden[MarkerPosition * HiddenSize],
       MarkerHidden[MarkerIndex * HiddenSize], HiddenSize * SizeOf(Single));
   end;
 

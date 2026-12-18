@@ -14,10 +14,29 @@ begin
     '#include <metal_stdlib>'#10 +
     'using namespace metal;'#10 +
     #10 +
-    'struct Q8Block {'#10 +
-    '  half scale;'#10 +
-    '  int8_t quants[32];'#10 +
-    '};'#10 +
+    'static inline float decode_q8_0_element('#10 +
+    '    device const uchar* raw, uint element_index) {'#10 +
+    '  uint block_index = element_index >> 5;'#10 +
+    '  uint lane = element_index & 31u;'#10 +
+    '  device const uchar* block_ptr = raw + block_index * 34u;'#10 +
+    '  ushort scale_bits = (ushort)block_ptr[0] | ((ushort)block_ptr[1] << 8);'#10 +
+    '  float scale = float(as_type<half>(scale_bits));'#10 +
+    '  int8_t quantized = as_type<int8_t>(block_ptr[2u + lane]);'#10 +
+    '  return scale * float(quantized);'#10 +
+    '}'#10 +
+    #10 +
+    'static inline float reduce_sum_256('#10 +
+    '    threadgroup float* scratch, float value, uint tid, uint tg_size) {'#10 +
+    '  scratch[tid] = value;'#10 +
+    '  threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
+    '  for (uint stride = tg_size >> 1; stride > 0u; stride >>= 1) {'#10 +
+    '    if (tid < stride) scratch[tid] += scratch[tid + stride];'#10 +
+    '    threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
+    '  }'#10 +
+    '  float total = scratch[0];'#10 +
+    '  threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
+    '  return total;'#10 +
+    '}'#10 +
     #10 +
     'kernel void dequant_q8_0_to_f16('#10 +
     '    device const uchar* src [[buffer(0)]],'#10 +
@@ -25,13 +44,7 @@ begin
     '    constant uint& count [[buffer(2)]],'#10 +
     '    uint gid [[thread_position_in_grid]]) {'#10 +
     '  if (gid >= count) return;'#10 +
-    '  uint block_idx = gid >> 5;'#10 +
-    '  uint lane = gid & 31u;'#10 +
-    '  device const uchar* bp = src + block_idx * 34u;'#10 +
-    '  ushort scale_bits = (ushort)bp[0] | ((ushort)bp[1] << 8);'#10 +
-    '  float scale = float(as_type<half>(scale_bits));'#10 +
-    '  int8_t q = as_type<int8_t>(bp[2u + lane]);'#10 +
-    '  dst[gid] = half(scale * float(q));'#10 +
+    '  dst[gid] = half(decode_q8_0_element(src, gid));'#10 +
     '}'#10 +
     #10 +
     'struct EmbedParams {'#10 +
@@ -55,40 +68,21 @@ begin
     '  uint tok = (uint)token_ids[row];'#10 +
     '  float local_sum = 0.0f;'#10 +
     '  for (uint c = tid; c < p.hidden; c += tg_size) {'#10 +
-    '    float v = 0.0f;'#10 +
     '    uint elem = tok * p.hidden + c;'#10 +
-    '    if (p.is_q8 != 0u) {'#10 +
-    '      uint bi = elem >> 5;'#10 +
-    '      uint lane = elem & 31u;'#10 +
-    '      device const uchar* bp = emb_raw + bi * 34u;'#10 +
-    '      ushort sb = (ushort)bp[0] | ((ushort)bp[1] << 8);'#10 +
-    '      v = float(as_type<half>(sb)) * float(as_type<int8_t>(bp[2u + lane]));'#10 +
-    '    } else {'#10 +
-    '      device const half* eh = (device const half*)emb_raw;'#10 +
-    '      v = float(eh[elem]);'#10 +
-    '    }'#10 +
+    '    float v = (p.is_q8 != 0u)'#10 +
+    '      ? decode_q8_0_element(emb_raw, elem)'#10 +
+    '      : float(((device const half*)emb_raw)[elem]);'#10 +
     '    out_buf[row * p.hidden + c] = half(v);'#10 +
     '    local_sum += v;'#10 +
     '  }'#10 +
-    '  shared_sum[tid] = local_sum;'#10 +
-    '  threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
-    '  for (uint s = tg_size >> 1; s > 0; s >>= 1) {'#10 +
-    '    if (tid < s) shared_sum[tid] += shared_sum[tid + s];'#10 +
-    '    threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
-    '  }'#10 +
-    '  float mean = shared_sum[0] / float(p.hidden);'#10 +
+    '  float mean = reduce_sum_256(shared_sum, local_sum, tid, tg_size) / float(p.hidden);'#10 +
     '  float local_var = 0.0f;'#10 +
     '  for (uint c = tid; c < p.hidden; c += tg_size) {'#10 +
     '    float d = float(out_buf[row * p.hidden + c]) - mean;'#10 +
     '    local_var += d * d;'#10 +
     '  }'#10 +
-    '  shared_sum[tid] = local_var;'#10 +
-    '  threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
-    '  for (uint s = tg_size >> 1; s > 0; s >>= 1) {'#10 +
-    '    if (tid < s) shared_sum[tid] += shared_sum[tid + s];'#10 +
-    '    threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
-    '  }'#10 +
-    '  float inv_std = rsqrt(shared_sum[0] / float(p.hidden) + p.eps);'#10 +
+    '  float variance = reduce_sum_256(shared_sum, local_var, tid, tg_size) / float(p.hidden);'#10 +
+    '  float inv_std = rsqrt(variance + p.eps);'#10 +
     '  for (uint c = tid; c < p.hidden; c += tg_size) {'#10 +
     '    float v = (float(out_buf[row * p.hidden + c]) - mean) * inv_std * norm_w[c];'#10 +
     '    out_buf[row * p.hidden + c] = half(v);'#10 +
@@ -116,25 +110,14 @@ begin
     '  uint base = row * p.cols;'#10 +
     '  float s = 0.0f;'#10 +
     '  for (uint c = tid; c < p.cols; c += tg_size) s += float(inp[base + c]);'#10 +
-    '  scratch[tid] = s;'#10 +
-    '  threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
-    '  for (uint k = tg_size >> 1; k > 0; k >>= 1) {'#10 +
-    '    if (tid < k) scratch[tid] += scratch[tid + k];'#10 +
-    '    threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
-    '  }'#10 +
-    '  float mean = scratch[0] / float(p.cols);'#10 +
+    '  float mean = reduce_sum_256(scratch, s, tid, tg_size) / float(p.cols);'#10 +
     '  float v = 0.0f;'#10 +
     '  for (uint c = tid; c < p.cols; c += tg_size) {'#10 +
     '    float d = float(inp[base + c]) - mean;'#10 +
     '    v += d * d;'#10 +
     '  }'#10 +
-    '  scratch[tid] = v;'#10 +
-    '  threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
-    '  for (uint k = tg_size >> 1; k > 0; k >>= 1) {'#10 +
-    '    if (tid < k) scratch[tid] += scratch[tid + k];'#10 +
-    '    threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
-    '  }'#10 +
-    '  float inv_std = rsqrt(scratch[0] / float(p.cols) + p.eps);'#10 +
+    '  float variance = reduce_sum_256(scratch, v, tid, tg_size) / float(p.cols);'#10 +
+    '  float inv_std = rsqrt(variance + p.eps);'#10 +
     '  for (uint c = tid; c < p.cols; c += tg_size) {'#10 +
     '    float y = (float(inp[base + c]) - mean) * inv_std * w[c];'#10 +
     '    if (p.has_bias != 0u) y += b[c];'#10 +
@@ -232,7 +215,7 @@ begin
     '  float scale;'#10 +
     '};'#10 +
     #10 +
-    'kernel void flash_attention_f16('#10 +
+    'kernel void online_attention_f16('#10 +
     '    device const half* q_buf [[buffer(0)]],'#10 +
     '    device const half* k_buf [[buffer(1)]],'#10 +
     '    device const half* v_buf [[buffer(2)]],'#10 +
@@ -266,6 +249,7 @@ begin
     '      threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
     '    }'#10 +
     '    float score = dot_scratch[0] * p.scale;'#10 +
+    '    threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
     '    float m_new = max(m_val, score);'#10 +
     '    float alpha = exp(m_val - m_new);'#10 +
     '    float prob = exp(score - m_new);'#10 +

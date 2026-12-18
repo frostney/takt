@@ -17,6 +17,11 @@ const
   LAYA_DEFAULT_FILENAME = 'Laya-Q8_0.gguf';
   LAYA_DEFAULT_URL =
     'https://huggingface.co/ggml-org/Laya-GGUF/resolve/main/Laya-Q8_0.gguf';
+  LAYA_DEFAULT_SHA256 =
+    'ac6a51fd7a7907bc9dd61e85f7e6b989f57a635e2232a8f0345f5c51ca6cb3ea';
+
+type
+  EUsageError = class(Exception);
 
 procedure PrintUsage;
 begin
@@ -24,11 +29,11 @@ begin
   WriteLn;
   WriteLn('usage:');
   WriteLn('  takt --version');
-  WriteLn('  takt info [--model <path>] [--backend auto|metal|cpu] [--reference]');
-  WriteLn('  takt decide --stdin [--model <path>] [--backend auto|metal|cpu] [--reference]');
-  WriteLn('  takt bench [--model <path>] [--backend auto|metal|cpu] [--runs <n>]');
+  WriteLn('  takt info [--model <path>] [--sha256 <hex>] [--backend auto|metal|cpu] [--reference]');
+  WriteLn('  takt decide --stdin [--model <path>] [--sha256 <hex>] [--backend auto|metal|cpu] [--reference]');
+  WriteLn('  takt bench [--model <path>] [--sha256 <hex>] [--backend auto|metal|cpu] [--runs <n>] [--reference]');
   WriteLn('  takt verify <file> [--sha256 <hex>]');
-  WriteLn('  takt fetch [--output <path>] [--url <url>]');
+  WriteLn('  takt fetch [--output <path>] [--url <https-url>] [--sha256 <hex>]');
 end;
 
 function ReadAllStdIn: UTF8String;
@@ -52,11 +57,14 @@ var
   Lower: string;
 begin
   Lower := LowerCase(Trim(AValue));
+  if (Lower = '') or (Lower = 'auto') then
+    Exit(tlbAuto);
   if Lower = 'metal' then
     Exit(tlbMetal);
   if Lower = 'cpu' then
     Exit(tlbCPU);
-  Result := tlbAuto;
+  raise EUsageError.CreateFmt(
+    'invalid --backend "%s" (expected auto, metal, or cpu)', [AValue]);
 end;
 
 function HasFlag(const AFlag: string): Boolean;
@@ -74,9 +82,13 @@ function GetFlagValue(const AFlag: string;
 var
   I: Integer;
 begin
-  for I := 2 to ParamCount - 1 do
+  for I := 2 to ParamCount do
     if ParamStr(I) = AFlag then
+    begin
+      if I >= ParamCount then
+        raise EUsageError.CreateFmt('missing value for %s', [AFlag]);
       Exit(ParamStr(I + 1));
+    end;
   Result := ADefault;
 end;
 
@@ -98,8 +110,9 @@ begin
     ResolvedPath) then
   begin
     if ExplicitPath <> '' then
-      raise Exception.CreateFmt('Model file not found: %s', [ExplicitPath]);
-    Exit(TTaktReferenceModel.Create);
+      raise Exception.CreateFmt('model file not found: %s', [ExplicitPath]);
+    raise Exception.Create(
+      'no model file found; pass --model <path>, --reference, or run "takt fetch"');
   end;
 
   Result := TaktLoadLayaModel(ResolvedPath, Backend, ExpectedHash);
@@ -114,6 +127,11 @@ begin
     WriteLn(string(TaktModelInfoToJSON(Model.Info)));
     Result := 0;
   except
+    on Error: EUsageError do
+    begin
+      WriteLn(StdErr, 'takt info: ', Error.Message);
+      Result := 2;
+    end;
     on Error: Exception do
     begin
       WriteLn(StdErr, 'takt info: ', Error.Message);
@@ -134,7 +152,16 @@ begin
     Exit(2);
   end;
   FilePath := ParamStr(2);
-  ExpectedHash := UTF8String(GetFlagValue('--sha256'));
+  try
+    ExpectedHash := UTF8String(GetFlagValue('--sha256'));
+  except
+    on Error: EUsageError do
+    begin
+      WriteLn(StdErr, 'takt verify: ', Error.Message);
+      Exit(2);
+    end;
+  end;
+
   if not FileExists(FilePath) then
   begin
     WriteLn(StdErr, 'takt verify: file not found: ', FilePath);
@@ -163,6 +190,21 @@ var
   Engine: IDecisionEngine;
   DecisionResult: TTaktDecisionResult;
 begin
+  try
+    Model := LoadRequestedModel;
+  except
+    on Error: EUsageError do
+    begin
+      WriteLn(StdErr, 'takt decide: ', Error.Message);
+      Exit(2);
+    end;
+    on Error: Exception do
+    begin
+      WriteLn(StdErr, 'takt decide: ', Error.Message);
+      Exit(1);
+    end;
+  end;
+
   RequestJSON := ReadAllStdIn;
   if not TaktParseDecideRequestJSON(RequestJSON, State, Questions,
     ParseError) then
@@ -172,7 +214,6 @@ begin
   end;
 
   try
-    Model := LoadRequestedModel;
     Engine := Model.CreateEngine;
     DecisionResult := Engine.Decide(State, Questions);
     WriteLn(string(TaktDecisionResultToJSON(DecisionResult)));
@@ -195,16 +236,18 @@ var
   Engine: IDecisionEngine;
   Questions: TTaktQuestionArray;
   Decision: TTaktDecisionResult;
+  RunsText: string;
   Runs: Integer;
   I: Integer;
   StartTick: QWord;
-  ElapsedMs: Double;
+  ElapsedMilliseconds: Double;
 begin
-  Runs := StrToIntDef(GetFlagValue('--runs', '10'), 10);
-  if Runs < 1 then
-    Runs := 1;
-
   try
+    RunsText := GetFlagValue('--runs', '10');
+    if (not TryStrToInt(RunsText, Runs)) or (Runs < 1) then
+      raise EUsageError.CreateFmt(
+        'invalid --runs "%s" (expected positive integer)', [RunsText]);
+
     StartTick := GetTickCount64;
     Model := LoadRequestedModel;
     Engine := Model.CreateEngine;
@@ -235,20 +278,33 @@ begin
 
     StartTick := GetTickCount64;
     for I := 1 to Runs do
+    begin
       Decision := Engine.Decide(
         '{"file":"invoice_2026_04.pdf","text":"Tax Invoice #4421 Total EUR 420.00"}',
         Questions);
-    ElapsedMs := Double(GetTickCount64 - StartTick);
+      if not Decision.Ok then
+      begin
+        WriteLn(StdErr, 'takt bench: run ', I, ' failed: ',
+          string(Decision.ErrorMessage));
+        Exit(1);
+      end;
+    end;
+    ElapsedMilliseconds := Double(GetTickCount64 - StartTick);
 
     WriteLn(Format('runs=%d tokens=%d choice=%s confidence=%.4f avg=%.2f ms/q', [
       Runs,
       Decision.Usage.InputTokens,
       string(Decision.Answers[0].ChoiceKey),
       Decision.Answers[0].Confidence,
-      ElapsedMs / Runs
+      ElapsedMilliseconds / Runs
     ]));
     Result := 0;
   except
+    on Error: EUsageError do
+    begin
+      WriteLn(StdErr, 'takt bench: ', Error.Message);
+      Result := 2;
+    end;
     on Error: Exception do
     begin
       WriteLn(StdErr, 'takt bench: ', Error.Message);
@@ -261,32 +317,81 @@ function RunFetch: Integer;
 var
   TargetPath: string;
   PartPath: string;
-  Url: string;
+  URL: string;
+  ExpectedHash: UTF8String;
+  ActualHash: UTF8String;
   OutputText: string;
+  CommandSucceeded: Boolean;
 begin
-  TargetPath := GetFlagValue('--output');
-  if TargetPath = '' then
-    TargetPath := IncludeTrailingPathDelimiter(TaktDefaultCacheDirectory) +
-      LAYA_DEFAULT_FILENAME;
-  Url := GetFlagValue('--url', LAYA_DEFAULT_URL);
+  try
+    TargetPath := GetFlagValue('--output');
+    if TargetPath = '' then
+      TargetPath := IncludeTrailingPathDelimiter(TaktDefaultCacheDirectory) +
+        LAYA_DEFAULT_FILENAME;
+    URL := GetFlagValue('--url', LAYA_DEFAULT_URL);
+    ExpectedHash := UTF8String(GetFlagValue('--sha256'));
+    if (ExpectedHash = '') and (URL = LAYA_DEFAULT_URL) then
+      ExpectedHash := LAYA_DEFAULT_SHA256;
+    if ExpectedHash = '' then
+      raise EUsageError.Create(
+        '--sha256 is required when fetching a custom --url');
+  except
+    on Error: EUsageError do
+    begin
+      WriteLn(StdErr, 'takt fetch: ', Error.Message);
+      Exit(2);
+    end;
+  end;
 
   ForceDirectories(ExtractFileDir(ExpandFileName(TargetPath)));
   PartPath := TargetPath + '.part';
-  WriteLn('fetching ', Url, ' -> ', TargetPath);
-  if not RunCommand('curl', ['-fSL', '-C', '-', '-o', PartPath, Url],
-    OutputText) then
+  if FileExists(PartPath) then
+    DeleteFile(PartPath);
+
+  WriteLn('fetching ', URL, ' -> ', TargetPath);
+  try
+    CommandSucceeded := RunCommand('curl', [
+      '-fSL',
+      '--proto', '=https',
+      '--proto-redir', '=https',
+      '-o', PartPath,
+      '--',
+      URL
+    ], OutputText);
+  except
+    on Error: Exception do
+    begin
+      if FileExists(PartPath) then
+        DeleteFile(PartPath);
+      WriteLn(StdErr, 'takt fetch: failed to invoke curl: ', Error.Message);
+      Exit(1);
+    end;
+  end;
+
+  if not CommandSucceeded then
   begin
+    if FileExists(PartPath) then
+      DeleteFile(PartPath);
     WriteLn(StdErr, 'takt fetch: curl failed: ', OutputText);
     Exit(1);
   end;
-  if FileExists(TargetPath) then
-    DeleteFile(TargetPath);
-  if not RenameFile(PartPath, TargetPath) then
+
+  if not TaktVerifyFileSHA256(PartPath, ExpectedHash, ActualHash) then
   begin
-    WriteLn(StdErr, 'takt fetch: failed to move downloaded file into place');
+    DeleteFile(PartPath);
+    WriteLn(StdErr, 'takt fetch: SHA-256 verification failed');
+    WriteLn(StdErr, '  expected: ', string(ExpectedHash));
+    WriteLn(StdErr, '  actual:   ', string(ActualHash));
     Exit(1);
   end;
-  WriteLn('saved ', TargetPath);
+
+  if not RenameFile(PartPath, TargetPath) then
+  begin
+    DeleteFile(PartPath);
+    WriteLn(StdErr, 'takt fetch: failed to move verified file into place');
+    Exit(1);
+  end;
+  WriteLn('saved ', TargetPath, ' (sha256 ', string(ActualHash), ')');
   Result := 0;
 end;
 

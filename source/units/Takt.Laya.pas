@@ -27,13 +27,13 @@ type
     FInfo: TTaktModelInfo;
     FTokenizer: TTaktBPETokenizer;
     FCPUWeights: TLayaCPUWeights;
-    FCPUWeightsRef: IInterface;
+    FCPUWeightsInterface: IInterface;
     FMetalWeights: TLayaMetalWeights;
-    FMetalWeightsRef: IInterface;
+    FMetalWeightsInterface: IInterface;
     FUseMetal: Boolean;
     FLoaded: Boolean;
     FStateLock: TCriticalSection;
-    procedure InitFromGGUF(const AGGUF: TTaktGGUFFile;
+    procedure InitializeFromGGUF(const AGGUF: TTaktGGUFFile;
       const ABackend: TTaktLayaBackend);
   public
     constructor CreateFromFile(const AFilePath: string;
@@ -71,9 +71,9 @@ type
   TTaktLayaEngine = class(TInterfacedObject, IDecisionEngine)
   private
     FModel: TTaktLayaModel;
-    FModelRef: ITaktModel;
+    FModelInterface: ITaktModel;
     FCPUWeights: TLayaCPUWeights;
-    FCPUWeightsRef: IInterface;
+    FCPUWeightsInterface: IInterface;
     FMetalWorkspace: TLayaMetalWorkspace;
     FRunLock: TCriticalSection;
     function RunSingleQuestion(const AState: UTF8String;
@@ -105,7 +105,7 @@ begin
   Result := Model.CreateEngine;
 end;
 
-procedure TTaktLayaModel.InitFromGGUF(const AGGUF: TTaktGGUFFile;
+procedure TTaktLayaModel.InitializeFromGGUF(const AGGUF: TTaktGGUFFile;
   const ABackend: TTaktLayaBackend);
 begin
   FConfig := TaktParseLayaConfig(AGGUF);
@@ -123,12 +123,12 @@ begin
   if FUseMetal then
   begin
     FMetalWeights := TLayaMetalWeights.CreateFromGGUF(AGGUF, FConfig);
-    FMetalWeightsRef := FMetalWeights;
+    FMetalWeightsInterface := FMetalWeights;
   end
   else
   begin
     FCPUWeights := TLayaCPUWeights.CreateFromGGUF(AGGUF, FConfig);
-    FCPUWeightsRef := FCPUWeights;
+    FCPUWeightsInterface := FCPUWeights;
   end;
 
   FInfo := Default(TTaktModelInfo);
@@ -168,7 +168,7 @@ begin
 
   GGUF := TTaktGGUFFile.CreateFromFile(AFilePath);
   try
-    InitFromGGUF(GGUF, ABackend);
+    InitializeFromGGUF(GGUF, ABackend);
   finally
     GGUF.Free;
   end;
@@ -183,7 +183,7 @@ begin
   FStateLock := TCriticalSection.Create;
   GGUF := TTaktGGUFFile.CreateFromStream(AStream, AOwnsStream);
   try
-    InitFromGGUF(GGUF, ABackend);
+    InitializeFromGGUF(GGUF, ABackend);
   finally
     GGUF.Free;
   end;
@@ -225,9 +225,9 @@ begin
   try
     FLoaded := False;
     FMetalWeights := nil;
-    FMetalWeightsRef := nil;
+    FMetalWeightsInterface := nil;
     FCPUWeights := nil;
-    FCPUWeightsRef := nil;
+    FCPUWeightsInterface := nil;
     FInfo.ResidentBytes := 0;
   finally
     FStateLock.Release;
@@ -248,14 +248,14 @@ constructor TTaktLayaEngine.Create(const AModel: TTaktLayaModel);
 begin
   inherited Create;
   FModel := AModel;
-  FModelRef := AModel;
+  FModelInterface := AModel;
   FRunLock := TCriticalSection.Create;
   if AModel.FUseMetal then
     FMetalWorkspace := TLayaMetalWorkspace.Create(AModel.FMetalWeights)
   else
   begin
     FCPUWeights := AModel.FCPUWeights;
-    FCPUWeightsRef := AModel.FCPUWeightsRef;
+    FCPUWeightsInterface := AModel.FCPUWeightsInterface;
   end;
 end;
 
@@ -264,8 +264,8 @@ begin
   FRunLock.Free;
   FMetalWorkspace.Free;
   FCPUWeights := nil;
-  FCPUWeightsRef := nil;
-  FModelRef := nil;
+  FCPUWeightsInterface := nil;
+  FModelInterface := nil;
   inherited Destroy;
 end;
 
@@ -286,21 +286,30 @@ begin
   ATokenCount := 0;
   AErrorMessage := '';
 
-  if not TaktBuildLayaSequence(FModel.FTokenizer, AState, AQuestion, Encoded,
-    AErrorMessage, FModel.FConfig.MaxHeadTokens,
-    FModel.FConfig.MaxSequenceLength) then
-    Exit(False);
+  try
+    if not TaktBuildLayaSequence(FModel.FTokenizer, AState, AQuestion, Encoded,
+      AErrorMessage, FModel.FConfig.MaxHeadTokens,
+      FModel.FConfig.MaxSequenceLength) then
+      Exit(False);
 
-  ATokenCount := Length(Encoded.Tokens);
-  if FModel.FUseMetal then
-    Logits := FMetalWorkspace.RunForward(Encoded)
-  else
-    Logits := TaktRunLayaCPUForward(FCPUWeights, Encoded);
+    ATokenCount := Length(Encoded.Tokens);
+    if FModel.FUseMetal then
+      Logits := FMetalWorkspace.RunForward(Encoded)
+    else
+      Logits := TaktRunLayaCPUForward(FCPUWeights, Encoded);
 
-  Temperature := TaktLayaTemperature(FModel.FConfig, AQuestion.Kind,
-    Length(Encoded.MarkerPositions));
-  AAnswer := TaktBuildAnswer(AQuestion, Logits, Temperature, -1.0);
-  Result := True;
+    Temperature := TaktLayaTemperature(FModel.FConfig, AQuestion.Kind,
+      Length(Encoded.MarkerPositions));
+    // Laya-GGUF checkpoints do not include an act head; -1.0 omits act_probability.
+    AAnswer := TaktBuildAnswer(AQuestion, Logits, Temperature, -1.0);
+    Result := True;
+  except
+    on Error: Exception do
+    begin
+      AErrorMessage := UTF8String(Error.Message);
+      Result := False;
+    end;
+  end;
 end;
 
 function TTaktLayaEngine.Decide(const AState: UTF8String;
@@ -362,8 +371,8 @@ begin
   if Length(AItems) = 0 then
     Exit(TaktBatchError('At least one batch item is required'));
 
-  // Sort execution order by state byte length to minimize GPU workspace churn,
-  // while preserving original item order in Result.Results.
+  // Sort descending by state byte length so GPU scratch buffers allocate once
+  // for the longest prompt in the batch while preserving Result.Results order.
   SetLength(Order, Length(AItems));
   for I := 0 to High(AItems) do
     Order[I] := I;
@@ -372,7 +381,7 @@ begin
     KeyIndex := Order[I];
     J := I - 1;
     while (J >= 0) and
-      (Length(AItems[Order[J]].State) > Length(AItems[KeyIndex].State)) do
+      (Length(AItems[Order[J]].State) < Length(AItems[KeyIndex].State)) do
     begin
       Order[J + 1] := Order[J];
       Dec(J);

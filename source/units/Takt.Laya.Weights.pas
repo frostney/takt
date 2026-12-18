@@ -7,7 +7,12 @@ interface
 uses
   Takt.CPU.Math,
   Takt.Engine,
-  Takt.GGUF;
+  Takt.GGUF,
+  Takt.Laya.Prompt;
+
+const
+  LAYA_TOKEN_TYPE_COUNT = 3;
+  LAYA_METAL_MAX_HEAD_DIMENSION = 64;
 
 type
   TLayaTemperatureEntry = record
@@ -94,8 +99,18 @@ function TaktLayaTemperature(const AConfig: TLayaConfig;
   const AKind: TTaktQuestionKind; const AOptionCount: Integer): Double;
 function TaktLayaIsLocalLayer(const AConfig: TLayaConfig;
   const ALayerIndex: Integer): Boolean;
+procedure TaktLayaLayerAttentionParameters(const AConfig: TLayaConfig;
+  const ALayerIndex: Integer; out ARoPETheta: Double;
+  out AWindowHalfWidth: Integer);
+function TaktLayaBlockTensorName(const ALayerIndex: Integer;
+  const ASuffix: UTF8String): UTF8String;
+function TaktRequireTensorShape(const AGGUF: TTaktGGUFFile;
+  const AName: UTF8String; const ADimensionZero: UInt64;
+  const ADimensionOne: UInt64 = 0): TGGUFTensorInfo;
+procedure TaktValidateLayaInput(const AConfig: TLayaConfig;
+  const AEncoded: TLayaEncodedQuestion);
 procedure TaktLoadLayaScorerWeights(const AGGUF: TTaktGGUFFile;
-  out AScorer: TLayaScorerWeights);
+  const AHiddenSize: Integer; out AScorer: TLayaScorerWeights);
 
 implementation
 
@@ -107,12 +122,13 @@ uses
 const
   TEMPERATURE_PREFIX = 'modern-bert.decision.temperature.';
 
-function RequireTensorFloat32(const AGGUF: TTaktGGUFFile;
-  const AName: UTF8String): TSingleArray;
+function SafeUInt32ToInteger(const AKey: UTF8String;
+  const AValue: UInt32): Integer;
 begin
-  if not AGGUF.ReadTensorFloat32(AName, Result) then
-    raise Exception.CreateFmt('Laya GGUF missing required tensor "%s"',
-      [string(AName)]);
+  if AValue > UInt32(MaxInt) then
+    raise Exception.CreateFmt('Laya GGUF metadata "%s" exceeds Integer range',
+      [string(AKey)]);
+  Result := Integer(AValue);
 end;
 
 function RequirePositiveUInt32(const AGGUF: TTaktGGUFFile;
@@ -123,7 +139,70 @@ begin
   if (not AGGUF.TryGetUInt32(AKey, RawValue)) or (RawValue = 0) then
     raise Exception.CreateFmt('Laya GGUF missing positive metadata "%s"',
       [string(AKey)]);
-  Result := Integer(RawValue);
+  Result := SafeUInt32ToInteger(AKey, RawValue);
+end;
+
+function ReadOptionalPositiveUInt32(const AGGUF: TTaktGGUFFile;
+  const AKey: UTF8String; const ADefault: Integer): Integer;
+var
+  RawValue: UInt32;
+begin
+  if AGGUF.TryGetUInt32(AKey, RawValue) and (RawValue > 0) then
+    Exit(SafeUInt32ToInteger(AKey, RawValue));
+  Result := ADefault;
+end;
+
+function TaktLayaBlockTensorName(const ALayerIndex: Integer;
+  const ASuffix: UTF8String): UTF8String;
+begin
+  Result := UTF8String('blk.' + IntToStr(ALayerIndex) + '.') + ASuffix;
+end;
+
+function TaktRequireTensorShape(const AGGUF: TTaktGGUFFile;
+  const AName: UTF8String; const ADimensionZero: UInt64;
+  const ADimensionOne: UInt64): TGGUFTensorInfo;
+var
+  ExpectedElements: UInt64;
+  ShapeMatches: Boolean;
+begin
+  if not AGGUF.TryFindTensor(AName, Result) then
+    raise Exception.CreateFmt('Laya GGUF missing required tensor "%s"',
+      [string(AName)]);
+
+  if ADimensionOne = 0 then
+  begin
+    ExpectedElements := ADimensionZero;
+    ShapeMatches :=
+      ((Result.DimensionCount = 1) and (Result.Dimensions[0] = ADimensionZero)) or
+      ((Result.DimensionCount = 2) and (Result.Dimensions[0] = ADimensionZero) and
+       (Result.Dimensions[1] = 1));
+  end
+  else
+  begin
+    ExpectedElements := ADimensionZero * ADimensionOne;
+    ShapeMatches := (Result.DimensionCount = 2) and
+      (Result.Dimensions[0] = ADimensionZero) and
+      (Result.Dimensions[1] = ADimensionOne);
+  end;
+
+  if (not ShapeMatches) or (Result.ElementCount <> Int64(ExpectedElements)) then
+    raise Exception.CreateFmt(
+      'Laya GGUF tensor "%s" shape mismatch (expected %dx%d, elements=%d)',
+      [string(AName), ADimensionZero, ADimensionOne, Result.ElementCount]);
+end;
+
+function RequireTensorFloat32Shaped(const AGGUF: TTaktGGUFFile;
+  const AName: UTF8String; const ADimensionZero: UInt64;
+  const ADimensionOne: UInt64 = 0): TSingleArray;
+var
+  TensorInfo: TGGUFTensorInfo;
+begin
+  TensorInfo := TaktRequireTensorShape(AGGUF, AName, ADimensionZero,
+    ADimensionOne);
+  if (not AGGUF.ReadTensorFloat32(AName, Result)) or
+    (Int64(Length(Result)) <> TensorInfo.ElementCount) then
+    raise Exception.CreateFmt('Laya GGUF failed to read tensor "%s"',
+      [string(AName)]);
 end;
 
 function DetectPrimaryQuantization(const AGGUF: TTaktGGUFFile): UTF8String;
@@ -150,7 +229,7 @@ var
   Keys: TUTF8StringArray;
   I: Integer;
   Count: Integer;
-  TempValue: Single;
+  TemperatureValue: Single;
   PrefixLength: Integer;
 begin
   Keys := AGGUF.FindMetadataKeysWithPrefix(TEMPERATURE_PREFIX);
@@ -158,22 +237,57 @@ begin
   SetLength(AConfig.Temperatures, Length(Keys));
   Count := 0;
   for I := 0 to High(Keys) do
-    if AGGUF.TryGetFloat32(Keys[I], TempValue) then
+    if AGGUF.TryGetFloat32(Keys[I], TemperatureValue) then
     begin
       AConfig.Temperatures[Count].Key :=
         Copy(Keys[I], PrefixLength + 1, Length(Keys[I]) - PrefixLength);
-      AConfig.Temperatures[Count].Value := TempValue;
+      AConfig.Temperatures[Count].Value := TemperatureValue;
       Inc(Count);
     end;
   SetLength(AConfig.Temperatures, Count);
+end;
+
+procedure ParseFeedForwardSizes(const AGGUF: TTaktGGUFFile;
+  var AConfig: TLayaConfig);
+var
+  FeedForwardArray: TInt32Array;
+  FeedForwardScalar: UInt32;
+  I: Integer;
+begin
+  if AGGUF.TryGetInt32Array('modern-bert.feed_forward_length',
+    FeedForwardArray) and (Length(FeedForwardArray) >= AConfig.TotalLayerCount) then
+  begin
+    AConfig.EncoderIntermediateSize := FeedForwardArray[0];
+    AConfig.DecisionIntermediateSize :=
+      FeedForwardArray[AConfig.EncoderLayerCount];
+    for I := 0 to AConfig.EncoderLayerCount - 1 do
+      if FeedForwardArray[I] <> AConfig.EncoderIntermediateSize then
+        raise Exception.Create(
+          'Laya GGUF encoder layers must share one feed_forward_length');
+    for I := AConfig.EncoderLayerCount to AConfig.TotalLayerCount - 1 do
+      if FeedForwardArray[I] <> AConfig.DecisionIntermediateSize then
+        raise Exception.Create(
+          'Laya GGUF decision layers must share one feed_forward_length');
+  end
+  else if AGGUF.TryGetUInt32('modern-bert.feed_forward_length',
+    FeedForwardScalar) and (FeedForwardScalar > 0) then
+  begin
+    AConfig.EncoderIntermediateSize := SafeUInt32ToInteger(
+      'modern-bert.feed_forward_length', FeedForwardScalar);
+    AConfig.DecisionIntermediateSize := AConfig.HiddenSize * 4;
+  end
+  else
+    raise Exception.Create('Laya GGUF missing modern-bert.feed_forward_length');
+
+  if (AConfig.EncoderIntermediateSize <= 0) or
+    (AConfig.DecisionIntermediateSize <= 0) then
+    raise Exception.Create('Laya GGUF feed_forward_length must be positive');
 end;
 
 function TaktParseLayaConfig(const AGGUF: TTaktGGUFFile): TLayaConfig;
 var
   Architecture: UTF8String;
   DecisionType: UTF8String;
-  FeedForwardArray: TInt32Array;
-  FeedForwardScalar: UInt32;
   RawUInt: UInt32;
   RawFloat: Single;
   I: Integer;
@@ -214,34 +328,17 @@ begin
   if (Result.HiddenSize mod Result.HeadCount) <> 0 then
     raise Exception.Create('Hidden size is not divisible by head count');
   Result.HeadDimension := Result.HiddenSize div Result.HeadCount;
+  if (Result.HeadDimension < 2) or ((Result.HeadDimension mod 2) <> 0) then
+    raise Exception.CreateFmt(
+      'Laya head dimension %d must be an even integer >= 2',
+      [Result.HeadDimension]);
 
-  if AGGUF.TryGetInt32Array('modern-bert.feed_forward_length',
-    FeedForwardArray) and (Length(FeedForwardArray) >= Result.TotalLayerCount) then
-  begin
-    Result.EncoderIntermediateSize := FeedForwardArray[0];
-    Result.DecisionIntermediateSize :=
-      FeedForwardArray[Result.EncoderLayerCount];
-  end
-  else if AGGUF.TryGetUInt32('modern-bert.feed_forward_length',
-    FeedForwardScalar) and (FeedForwardScalar > 0) then
-  begin
-    Result.EncoderIntermediateSize := Integer(FeedForwardScalar);
-    Result.DecisionIntermediateSize := Result.HiddenSize * 4;
-  end
-  else
-    raise Exception.Create('Laya GGUF missing modern-bert.feed_forward_length');
+  ParseFeedForwardSizes(AGGUF, Result);
 
-  if AGGUF.TryGetUInt32('modern-bert.context_length', RawUInt) and
-    (RawUInt > 0) then
-    Result.MaxSequenceLength := Integer(RawUInt)
-  else
-    Result.MaxSequenceLength := 8192;
-
-  if AGGUF.TryGetUInt32('modern-bert.decision.max_head_tokens', RawUInt) and
-    (RawUInt > 0) then
-    Result.MaxHeadTokens := Integer(RawUInt)
-  else
-    Result.MaxHeadTokens := 192;
+  Result.MaxSequenceLength := ReadOptionalPositiveUInt32(AGGUF,
+    'modern-bert.context_length', LAYA_DEFAULT_MAX_SEQUENCE_LENGTH);
+  Result.MaxHeadTokens := ReadOptionalPositiveUInt32(AGGUF,
+    'modern-bert.decision.max_head_tokens', LAYA_DEFAULT_MAX_HEAD_TOKENS);
 
   if AGGUF.TryGetFloat32('modern-bert.attention.layer_norm_epsilon',
     RawFloat) and (RawFloat > 0.0) then
@@ -262,15 +359,13 @@ begin
     Result.LocalRoPETheta := 10000.0;
 
   if AGGUF.TryGetUInt32('modern-bert.attention.sliding_window', RawUInt) then
-    Result.SlidingWindow := Integer(RawUInt)
+    Result.SlidingWindow := SafeUInt32ToInteger(
+      'modern-bert.attention.sliding_window', RawUInt)
   else
     Result.SlidingWindow := 128;
 
-  if AGGUF.TryGetUInt32('modern-bert.attention.sliding_window_pattern',
-    RawUInt) and (RawUInt > 0) then
-    Result.GlobalAttentionEveryN := Integer(RawUInt)
-  else
-    Result.GlobalAttentionEveryN := 3;
+  Result.GlobalAttentionEveryN := ReadOptionalPositiveUInt32(AGGUF,
+    'modern-bert.attention.sliding_window_pattern', 3);
 
   Result.ParameterCount := 0;
   for I := 0 to AGGUF.TensorCount - 1 do
@@ -320,16 +415,76 @@ begin
   Result := (ALayerIndex mod AConfig.GlobalAttentionEveryN) <> 0;
 end;
 
-procedure TaktLoadLayaScorerWeights(const AGGUF: TTaktGGUFFile;
-  out AScorer: TLayaScorerWeights);
+procedure TaktLayaLayerAttentionParameters(const AConfig: TLayaConfig;
+  const ALayerIndex: Integer; out ARoPETheta: Double;
+  out AWindowHalfWidth: Integer);
 begin
+  if TaktLayaIsLocalLayer(AConfig, ALayerIndex) then
+  begin
+    ARoPETheta := AConfig.LocalRoPETheta;
+    AWindowHalfWidth := AConfig.SlidingWindow div 2;
+  end
+  else
+  begin
+    ARoPETheta := AConfig.GlobalRoPETheta;
+    AWindowHalfWidth := 0;
+  end;
+end;
+
+procedure TaktValidateLayaInput(const AConfig: TLayaConfig;
+  const AEncoded: TLayaEncodedQuestion);
+var
+  SequenceLength: Integer;
+  I: Integer;
+  TokenId: Int32;
+  MarkerPosition: Integer;
+begin
+  SequenceLength := Length(AEncoded.Tokens);
+  if SequenceLength = 0 then
+    raise Exception.Create('Cannot run Laya forward pass on empty sequence');
+  if SequenceLength > AConfig.MaxSequenceLength then
+    raise Exception.CreateFmt(
+      'Encoded sequence length %d exceeds model context length %d',
+      [SequenceLength, AConfig.MaxSequenceLength]);
+  if (AEncoded.QuestionTypeIndex < 0) or
+    (AEncoded.QuestionTypeIndex >= LAYA_TOKEN_TYPE_COUNT) then
+    raise Exception.CreateFmt('Question type index %d out of range',
+      [AEncoded.QuestionTypeIndex]);
+
+  for I := 0 to SequenceLength - 1 do
+  begin
+    TokenId := AEncoded.Tokens[I];
+    if (TokenId < 0) or (TokenId >= AConfig.VocabSize) then
+      raise Exception.CreateFmt('Token id %d out of vocab range [0..%d)',
+        [TokenId, AConfig.VocabSize]);
+  end;
+
+  for I := 0 to High(AEncoded.MarkerPositions) do
+  begin
+    MarkerPosition := AEncoded.MarkerPositions[I];
+    if (MarkerPosition < 0) or (MarkerPosition >= SequenceLength) then
+      raise Exception.CreateFmt('Marker position %d out of sequence bounds [0..%d)',
+        [MarkerPosition, SequenceLength]);
+  end;
+end;
+
+procedure TaktLoadLayaScorerWeights(const AGGUF: TTaktGGUFFile;
+  const AHiddenSize: Integer; out AScorer: TLayaScorerWeights);
+var
+  Hidden: UInt64;
+begin
+  Hidden := UInt64(AHiddenSize);
   AScorer := Default(TLayaScorerWeights);
-  AScorer.NormWeight := RequireTensorFloat32(AGGUF, 'cls.norm.weight');
-  AScorer.NormBias := RequireTensorFloat32(AGGUF, 'cls.norm.bias');
-  AScorer.HiddenWeight := RequireTensorFloat32(AGGUF, 'cls.weight');
-  AScorer.HiddenBias := RequireTensorFloat32(AGGUF, 'cls.bias');
-  AScorer.OutputWeight := RequireTensorFloat32(AGGUF, 'cls.output.weight');
-  AScorer.OutputBias := RequireTensorFloat32(AGGUF, 'cls.output.bias');
+  AScorer.NormWeight := RequireTensorFloat32Shaped(AGGUF, 'cls.norm.weight',
+    Hidden);
+  AScorer.NormBias := RequireTensorFloat32Shaped(AGGUF, 'cls.norm.bias',
+    Hidden);
+  AScorer.HiddenWeight := RequireTensorFloat32Shaped(AGGUF, 'cls.weight',
+    Hidden, Hidden);
+  AScorer.HiddenBias := RequireTensorFloat32Shaped(AGGUF, 'cls.bias', Hidden);
+  AScorer.OutputWeight := RequireTensorFloat32Shaped(AGGUF, 'cls.output.weight',
+    Hidden);
+  AScorer.OutputBias := RequireTensorFloat32Shaped(AGGUF, 'cls.output.bias', 1);
 end;
 
 constructor TLayaCPUWeights.CreateFromGGUF(const AGGUF: TTaktGGUFFile;
@@ -337,70 +492,86 @@ constructor TLayaCPUWeights.CreateFromGGUF(const AGGUF: TTaktGGUFFile;
 var
   I: Integer;
   GlobalLayer: Integer;
-  Prefix: UTF8String;
-  OptionalNorm: TSingleArray;
+  Hidden: UInt64;
+  EncoderIntermediate: UInt64;
+  DecisionIntermediate: UInt64;
+  OptionalInfo: TGGUFTensorInfo;
 begin
   inherited Create;
   Config := AConfig;
-  TokenEmbedding := RequireTensorFloat32(AGGUF, 'token_embd.weight');
-  TokenEmbeddingNorm := RequireTensorFloat32(AGGUF, 'token_embd_norm.weight');
-  OutputNorm := RequireTensorFloat32(AGGUF, 'output_norm.weight');
-  TokenTypeEmbedding := RequireTensorFloat32(AGGUF, 'token_types.weight');
-  TaktLoadLayaScorerWeights(AGGUF, Scorer);
+  Hidden := UInt64(AConfig.HiddenSize);
+  EncoderIntermediate := UInt64(AConfig.EncoderIntermediateSize);
+  DecisionIntermediate := UInt64(AConfig.DecisionIntermediateSize);
+
+  TokenEmbedding := RequireTensorFloat32Shaped(AGGUF, 'token_embd.weight',
+    Hidden, UInt64(AConfig.VocabSize));
+  TokenEmbeddingNorm := RequireTensorFloat32Shaped(AGGUF,
+    'token_embd_norm.weight', Hidden);
+  OutputNorm := RequireTensorFloat32Shaped(AGGUF, 'output_norm.weight', Hidden);
+  TokenTypeEmbedding := RequireTensorFloat32Shaped(AGGUF, 'token_types.weight',
+    Hidden, LAYA_TOKEN_TYPE_COUNT);
+  TaktLoadLayaScorerWeights(AGGUF, AConfig.HiddenSize, Scorer);
 
   SetLength(EncoderLayers, AConfig.EncoderLayerCount);
   for I := 0 to AConfig.EncoderLayerCount - 1 do
   begin
-    Prefix := UTF8String('blk.' + IntToStr(I) + '.');
-    if AGGUF.ReadTensorFloat32(Prefix + 'attn_norm.weight', OptionalNorm) then
+    if AGGUF.TryFindTensor(TaktLayaBlockTensorName(I, 'attn_norm.weight'),
+      OptionalInfo) then
     begin
       EncoderLayers[I].HasAttentionNorm := True;
-      EncoderLayers[I].AttentionNormWeight := OptionalNorm;
+      EncoderLayers[I].AttentionNormWeight := RequireTensorFloat32Shaped(AGGUF,
+        TaktLayaBlockTensorName(I, 'attn_norm.weight'), Hidden);
     end
     else
       EncoderLayers[I].HasAttentionNorm := False;
 
-    EncoderLayers[I].AttentionQKVWeight :=
-      RequireTensorFloat32(AGGUF, Prefix + 'attn_qkv.weight');
-    EncoderLayers[I].AttentionOutputWeight :=
-      RequireTensorFloat32(AGGUF, Prefix + 'attn_output.weight');
-    EncoderLayers[I].FFNNormWeight :=
-      RequireTensorFloat32(AGGUF, Prefix + 'ffn_norm.weight');
-    EncoderLayers[I].FFNUpWeight :=
-      RequireTensorFloat32(AGGUF, Prefix + 'ffn_up.weight');
-    EncoderLayers[I].FFNDownWeight :=
-      RequireTensorFloat32(AGGUF, Prefix + 'ffn_down.weight');
+    EncoderLayers[I].AttentionQKVWeight := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(I, 'attn_qkv.weight'), Hidden, 3 * Hidden);
+    EncoderLayers[I].AttentionOutputWeight := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(I, 'attn_output.weight'), Hidden, Hidden);
+    EncoderLayers[I].FFNNormWeight := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(I, 'ffn_norm.weight'), Hidden);
+    EncoderLayers[I].FFNUpWeight := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(I, 'ffn_up.weight'), Hidden,
+      2 * EncoderIntermediate);
+    EncoderLayers[I].FFNDownWeight := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(I, 'ffn_down.weight'), EncoderIntermediate,
+      Hidden);
   end;
 
   SetLength(DecisionLayers, AConfig.DecisionLayerCount);
   for I := 0 to AConfig.DecisionLayerCount - 1 do
   begin
     GlobalLayer := AConfig.EncoderLayerCount + I;
-    Prefix := UTF8String('blk.' + IntToStr(GlobalLayer) + '.');
-    DecisionLayers[I].AttentionNormWeight :=
-      RequireTensorFloat32(AGGUF, Prefix + 'attn_norm.weight');
-    DecisionLayers[I].AttentionNormBias :=
-      RequireTensorFloat32(AGGUF, Prefix + 'attn_norm.bias');
-    DecisionLayers[I].AttentionQKVWeight :=
-      RequireTensorFloat32(AGGUF, Prefix + 'attn_qkv.weight');
-    DecisionLayers[I].AttentionQKVBias :=
-      RequireTensorFloat32(AGGUF, Prefix + 'attn_qkv.bias');
-    DecisionLayers[I].AttentionOutputWeight :=
-      RequireTensorFloat32(AGGUF, Prefix + 'attn_output.weight');
-    DecisionLayers[I].AttentionOutputBias :=
-      RequireTensorFloat32(AGGUF, Prefix + 'attn_output.bias');
-    DecisionLayers[I].FFNNormWeight :=
-      RequireTensorFloat32(AGGUF, Prefix + 'ffn_norm.weight');
-    DecisionLayers[I].FFNNormBias :=
-      RequireTensorFloat32(AGGUF, Prefix + 'ffn_norm.bias');
-    DecisionLayers[I].FFNUpWeight :=
-      RequireTensorFloat32(AGGUF, Prefix + 'ffn_up.weight');
-    DecisionLayers[I].FFNUpBias :=
-      RequireTensorFloat32(AGGUF, Prefix + 'ffn_up.bias');
-    DecisionLayers[I].FFNDownWeight :=
-      RequireTensorFloat32(AGGUF, Prefix + 'ffn_down.weight');
-    DecisionLayers[I].FFNDownBias :=
-      RequireTensorFloat32(AGGUF, Prefix + 'ffn_down.bias');
+    DecisionLayers[I].AttentionNormWeight := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'attn_norm.weight'), Hidden);
+    DecisionLayers[I].AttentionNormBias := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'attn_norm.bias'), Hidden);
+    DecisionLayers[I].AttentionQKVWeight := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'attn_qkv.weight'), Hidden,
+      3 * Hidden);
+    DecisionLayers[I].AttentionQKVBias := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'attn_qkv.bias'), 3 * Hidden);
+    DecisionLayers[I].AttentionOutputWeight := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'attn_output.weight'), Hidden,
+      Hidden);
+    DecisionLayers[I].AttentionOutputBias := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'attn_output.bias'), Hidden);
+    DecisionLayers[I].FFNNormWeight := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'ffn_norm.weight'), Hidden);
+    DecisionLayers[I].FFNNormBias := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'ffn_norm.bias'), Hidden);
+    DecisionLayers[I].FFNUpWeight := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'ffn_up.weight'), Hidden,
+      DecisionIntermediate);
+    DecisionLayers[I].FFNUpBias := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'ffn_up.bias'),
+      DecisionIntermediate);
+    DecisionLayers[I].FFNDownWeight := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'ffn_down.weight'),
+      DecisionIntermediate, Hidden);
+    DecisionLayers[I].FFNDownBias := RequireTensorFloat32Shaped(AGGUF,
+      TaktLayaBlockTensorName(GlobalLayer, 'ffn_down.bias'), Hidden);
   end;
 
   ResidentBytes := AConfig.ParameterCount * SizeOf(Single);

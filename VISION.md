@@ -9,7 +9,7 @@
    - a pure-Pascal `lwpt` package (`ITaktModel` + `IDecisionEngine`),
    - a small C ABI dynamic library (`libtakt.dylib` + `include/takt.h`), and
    - an optional subpackage (`packages/goccia/`) for host-injected, budget-capped `GocciaScript` embedding.
-3. **Policy stays in the host.** `IDecisionEngine` accepts plain UTF-8 state (text or JSON) and questions (`choice`, `score`, `noul`), returning raw calibrated probabilities, entropy confidence, `act_probability`, and token usage. Host applications (such as a file organiser or command launcher) own their own routing thresholds and safety rules.
+3. **Policy stays in the host.** `IDecisionEngine` accepts plain UTF-8 state (text or JSON) and questions (`choice`, `score`, `noul`), returning raw calibrated probabilities, entropy confidence, optional `act_probability` (populated when the loaded checkpoint includes an act head; omitted when absent, as in `Laya-GGUF`), and token usage. Host applications (such as a file organiser or command launcher) own their own routing thresholds and safety rules.
 4. **Zero-surprise library I/O.** Core library calls never touch the network, never download weights implicitly, and never require sidecar `.metallib` files.
 5. **Strict numerical verification.** Every loader is verified against a pure-FPC CPU reference backend on synthetic fixtures and against an external upstream reference (`llama-server` `/v1/systemone`) on real GGUF weights.
 

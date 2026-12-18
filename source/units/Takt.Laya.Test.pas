@@ -4,7 +4,6 @@ program Takt.Laya.Test;
 
 uses
   Classes,
-  Math,
   SysUtils,
 
   Takt.Engine,
@@ -30,6 +29,7 @@ type
     procedure SetupTests; override;
     procedure TestSyntheticLayaCPUForwardAndBatch;
     procedure TestSyntheticLayaMetalMatchesCPU;
+    procedure TestMalformedTensorShapeRejected;
     procedure TestUnloadRefusesSubsequentDecide;
   end;
 
@@ -48,25 +48,64 @@ begin
   AStream.WriteBuffer(AValue, SizeOf(AValue));
 end;
 
-procedure WriteGGUFStr(const AStream: TStream; const AText: UTF8String);
+procedure WriteGGUFString(const AStream: TStream; const AText: UTF8String);
 begin
   WriteUInt64(AStream, UInt64(Length(AText)));
   if Length(AText) > 0 then
     AStream.WriteBuffer(AText[1], Length(AText));
 end;
 
+procedure WriteKVString(const AStream: TStream; var AKVCount: UInt64;
+  const AKey, AValue: UTF8String);
+begin
+  WriteGGUFString(AStream, AKey);
+  WriteUInt32(AStream, Ord(gvtString));
+  WriteGGUFString(AStream, AValue);
+  Inc(AKVCount);
+end;
+
+procedure WriteKVUInt32(const AStream: TStream; var AKVCount: UInt64;
+  const AKey: UTF8String; const AValue: UInt32);
+begin
+  WriteGGUFString(AStream, AKey);
+  WriteUInt32(AStream, Ord(gvtUInt32));
+  WriteUInt32(AStream, AValue);
+  Inc(AKVCount);
+end;
+
+procedure WriteKVFloat32(const AStream: TStream; var AKVCount: UInt64;
+  const AKey: UTF8String; const AValue: Single);
+begin
+  WriteGGUFString(AStream, AKey);
+  WriteUInt32(AStream, Ord(gvtFloat32));
+  WriteFloat32(AStream, AValue);
+  Inc(AKVCount);
+end;
+
 procedure AlignStream(const AStream: TStream; const AAlignment: UInt64);
 var
-  ZeroByte: Byte;
+  ZeroBytes: array[0..31] of Byte;
   Remainder: UInt64;
-  I: Int64;
+  PadLength: UInt64;
 begin
   Remainder := UInt64(AStream.Position) mod AAlignment;
   if Remainder = 0 then
     Exit;
-  ZeroByte := 0;
-  for I := 0 to Int64(AAlignment - Remainder) - 1 do
-    AStream.WriteBuffer(ZeroByte, 1);
+  PadLength := AAlignment - Remainder;
+  FillChar(ZeroBytes, SizeOf(ZeroBytes), 0);
+  while PadLength > 0 do
+  begin
+    if PadLength >= SizeOf(ZeroBytes) then
+    begin
+      AStream.WriteBuffer(ZeroBytes[0], SizeOf(ZeroBytes));
+      Dec(PadLength, SizeOf(ZeroBytes));
+    end
+    else
+    begin
+      AStream.WriteBuffer(ZeroBytes[0], PadLength);
+      PadLength := 0;
+    end;
+  end;
 end;
 
 function MakeDeterministicFloat(const ASeed, AIndex: Integer;
@@ -83,42 +122,67 @@ begin
 end;
 
 procedure AddFloat32Tensor(var ATensors: TTensorBlobArray;
-  const AName: UTF8String; const ADimZero, ADimOne: UInt64;
+  const AName: UTF8String; const ADimensionZero, ADimensionOne: UInt64;
   const ASeed: Integer; const AScale: Single; const AOffsetBias: Single = 0.0);
 var
   Index: Integer;
   Count: Int64;
   I: Integer;
-  Val: Single;
+  Sample: Single;
+  Destination: PSingle;
 begin
   Index := Length(ATensors);
   SetLength(ATensors, Index + 1);
   ATensors[Index].Name := AName;
-  if ADimOne > 0 then
+  if ADimensionOne > 0 then
   begin
     ATensors[Index].DimensionCount := 2;
-    ATensors[Index].Dimensions[0] := ADimZero;
-    ATensors[Index].Dimensions[1] := ADimOne;
-    Count := Int64(ADimZero * ADimOne);
+    ATensors[Index].Dimensions[0] := ADimensionZero;
+    ATensors[Index].Dimensions[1] := ADimensionOne;
+    Count := Int64(ADimensionZero * ADimensionOne);
   end
   else
   begin
     ATensors[Index].DimensionCount := 1;
-    ATensors[Index].Dimensions[0] := ADimZero;
+    ATensors[Index].Dimensions[0] := ADimensionZero;
     ATensors[Index].Dimensions[1] := 0;
-    Count := Int64(ADimZero);
+    Count := Int64(ADimensionZero);
   end;
   ATensors[Index].TensorType := GGML_TYPE_F32;
   SetLength(ATensors[Index].Bytes, Count * SizeOf(Single));
+  Destination := PSingle(@ATensors[Index].Bytes[0]);
   for I := 0 to Count - 1 do
   begin
-    Val := AOffsetBias + MakeDeterministicFloat(ASeed, I, AScale);
-    Move(Val, ATensors[Index].Bytes[I * 4], 4);
+    Sample := AOffsetBias + MakeDeterministicFloat(ASeed, I, AScale);
+    Destination[I] := Sample;
   end;
 end;
 
+procedure AddFloat16MatrixTensor(var ATensors: TTensorBlobArray;
+  const AName: UTF8String; const AColumns, ARows: UInt64;
+  const ASeed: Integer; const AScale: Single);
+var
+  Index: Integer;
+  Count: Int64;
+  I: Integer;
+  Destination: PUInt16;
+begin
+  Index := Length(ATensors);
+  SetLength(ATensors, Index + 1);
+  ATensors[Index].Name := AName;
+  ATensors[Index].DimensionCount := 2;
+  ATensors[Index].Dimensions[0] := AColumns;
+  ATensors[Index].Dimensions[1] := ARows;
+  ATensors[Index].TensorType := GGML_TYPE_F16;
+  Count := Int64(AColumns * ARows);
+  SetLength(ATensors[Index].Bytes, Count * SizeOf(UInt16));
+  Destination := PUInt16(@ATensors[Index].Bytes[0]);
+  for I := 0 to Count - 1 do
+    Destination[I] := TaktSingleToHalf(MakeDeterministicFloat(ASeed, I, AScale));
+end;
+
 procedure AddQ8MatrixTensor(var ATensors: TTensorBlobArray;
-  const AName: UTF8String; const ACols, ARows: UInt64;
+  const AName: UTF8String; const AColumns, ARows: UInt64;
   const ASeed: Integer; const AScale: Single);
 var
   Index: Integer;
@@ -127,17 +191,17 @@ var
   BlockIndex: Int64;
   Lane: Integer;
   ScaleBits: UInt16;
-  QuantVal: ShortInt;
+  QuantizedValue: ShortInt;
   BlockOffset: Int64;
 begin
   Index := Length(ATensors);
   SetLength(ATensors, Index + 1);
   ATensors[Index].Name := AName;
   ATensors[Index].DimensionCount := 2;
-  ATensors[Index].Dimensions[0] := ACols;
+  ATensors[Index].Dimensions[0] := AColumns;
   ATensors[Index].Dimensions[1] := ARows;
   ATensors[Index].TensorType := GGML_TYPE_Q8_0;
-  ElementCount := Int64(ACols * ARows);
+  ElementCount := Int64(AColumns * ARows);
   BlockCount := ElementCount div Q8_0_BLOCK_ELEMENTS;
   SetLength(ATensors[Index].Bytes, BlockCount * Q8_0_BLOCK_BYTES);
 
@@ -145,110 +209,151 @@ begin
   for BlockIndex := 0 to BlockCount - 1 do
   begin
     BlockOffset := BlockIndex * Q8_0_BLOCK_BYTES;
-    Move(ScaleBits, ATensors[Index].Bytes[BlockOffset], 2);
+    PUInt16(@ATensors[Index].Bytes[BlockOffset])^ := ScaleBits;
     for Lane := 0 to Q8_0_BLOCK_ELEMENTS - 1 do
     begin
-      QuantVal := ShortInt(Round(MakeDeterministicFloat(ASeed,
-        Integer(BlockIndex * 32 + Lane), 60.0)));
-      ATensors[Index].Bytes[BlockOffset + 2 + Lane] := Byte(QuantVal);
+      QuantizedValue := ShortInt(Round(MakeDeterministicFloat(ASeed,
+        Integer(BlockIndex * Q8_0_BLOCK_ELEMENTS + Lane), 60.0)));
+      ATensors[Index].Bytes[BlockOffset + 2 + Lane] := Byte(QuantizedValue);
     end;
   end;
 end;
 
 procedure AddBFloat16Tensor(var ATensors: TTensorBlobArray;
-  const AName: UTF8String; const ADimZero: UInt64; const ASeed: Integer;
-  const AScale: Single);
+  const AName: UTF8String; const ADimensionZero, ADimensionOne: UInt64;
+  const ASeed: Integer; const AScale: Single);
 var
   Index: Integer;
+  Count: Int64;
   I: Integer;
-  Val: Single;
+  Sample: Single;
   Bits: UInt32;
-  BFloat: UInt16;
+  Destination: PUInt16;
 begin
   Index := Length(ATensors);
   SetLength(ATensors, Index + 1);
   ATensors[Index].Name := AName;
-  ATensors[Index].DimensionCount := 1;
-  ATensors[Index].Dimensions[0] := ADimZero;
-  ATensors[Index].Dimensions[1] := 0;
-  ATensors[Index].TensorType := GGML_TYPE_BF16;
-  SetLength(ATensors[Index].Bytes, ADimZero * 2);
-  for I := 0 to Integer(ADimZero) - 1 do
+  if ADimensionOne > 0 then
   begin
-    Val := MakeDeterministicFloat(ASeed, I, AScale);
-    Bits := PUInt32(@Val)^;
-    BFloat := UInt16(Bits shr 16);
-    Move(BFloat, ATensors[Index].Bytes[I * 2], 2);
+    ATensors[Index].DimensionCount := 2;
+    ATensors[Index].Dimensions[0] := ADimensionZero;
+    ATensors[Index].Dimensions[1] := ADimensionOne;
+    Count := Int64(ADimensionZero * ADimensionOne);
+  end
+  else
+  begin
+    ATensors[Index].DimensionCount := 1;
+    ATensors[Index].Dimensions[0] := ADimensionZero;
+    ATensors[Index].Dimensions[1] := 0;
+    Count := Int64(ADimensionZero);
+  end;
+  ATensors[Index].TensorType := GGML_TYPE_BF16;
+  SetLength(ATensors[Index].Bytes, Count * SizeOf(UInt16));
+  Destination := PUInt16(@ATensors[Index].Bytes[0]);
+  for I := 0 to Count - 1 do
+  begin
+    Sample := MakeDeterministicFloat(ASeed, I, AScale);
+    Bits := PUInt32(@Sample)^;
+    Destination[I] := UInt16(Bits shr 16);
   end;
 end;
 
-function BuildSyntheticLayaGGUFStream: TMemoryStream;
+function BuildSyntheticLayaGGUFStream(
+  const ATruncateTokenTypes: Boolean = False): TMemoryStream;
 const
   VOCAB_SIZE = 32;
-  HIDDEN = 64;
-  HEADS = 2;
-  ENC_LAYERS = 2;
-  DEC_LAYERS = 1;
-  TOTAL_LAYERS = ENC_LAYERS + DEC_LAYERS;
-  ENC_INTER = 64;
-  DEC_INTER = 128;
+  HIDDEN_SIZE = 128;
+  HEAD_COUNT = 2;
+  ENCODER_LAYER_COUNT = 2;
+  DECISION_LAYER_COUNT = 1;
+  TOTAL_LAYER_COUNT = ENCODER_LAYER_COUNT + DECISION_LAYER_COUNT;
+  ENCODER_INTERMEDIATE_SIZE = 128;
+  DECISION_INTERMEDIATE_SIZE = 256;
 var
   Tensors: TTensorBlobArray;
   I: Integer;
   Prefix: UTF8String;
   OffsetCursor: UInt64;
   Remainder: UInt64;
+  KVCount: UInt64;
+  TokenTypeRows: UInt64;
   VocabTokens: array[0..VOCAB_SIZE - 1] of UTF8String;
 begin
   SetLength(Tensors, 0);
 
-  // Core embeddings & norms
-  AddQ8MatrixTensor(Tensors, 'token_embd.weight', HIDDEN, VOCAB_SIZE, 11, 0.4);
-  AddFloat32Tensor(Tensors, 'token_embd_norm.weight', HIDDEN, 0, 12, 0.05, 1.0);
-  AddFloat32Tensor(Tensors, 'output_norm.weight', HIDDEN, 0, 13, 0.05, 1.0);
-  AddFloat32Tensor(Tensors, 'token_types.weight', HIDDEN, 3, 14, 0.1, 0.0);
+  if ATruncateTokenTypes then
+    TokenTypeRows := 1
+  else
+    TokenTypeRows := 3;
 
-  // Scorer tensors (including BF16 cls.output.weight matching real Laya-Q8_0!)
-  AddFloat32Tensor(Tensors, 'cls.norm.weight', HIDDEN, 0, 21, 0.05, 1.0);
-  AddFloat32Tensor(Tensors, 'cls.norm.bias', HIDDEN, 0, 22, 0.05, 0.0);
-  AddQ8MatrixTensor(Tensors, 'cls.weight', HIDDEN, HIDDEN, 23, 0.2);
-  AddFloat32Tensor(Tensors, 'cls.bias', HIDDEN, 0, 24, 0.05, 0.0);
-  AddBFloat16Tensor(Tensors, 'cls.output.weight', HIDDEN, 25, 0.3);
+  // Core embeddings and norms (head_dim = 128 / 2 = 64, exercising 2 SIMD groups).
+  AddQ8MatrixTensor(Tensors, 'token_embd.weight', HIDDEN_SIZE, VOCAB_SIZE,
+    11, 0.4);
+  AddFloat32Tensor(Tensors, 'token_embd_norm.weight', HIDDEN_SIZE, 0,
+    12, 0.05, 1.0);
+  AddFloat32Tensor(Tensors, 'output_norm.weight', HIDDEN_SIZE, 0,
+    13, 0.05, 1.0);
+  AddFloat32Tensor(Tensors, 'token_types.weight', HIDDEN_SIZE, TokenTypeRows,
+    14, 0.1, 0.0);
+
+  // Scorer tensors (including BF16 cls.output.weight matching real Laya-Q8_0).
+  AddFloat32Tensor(Tensors, 'cls.norm.weight', HIDDEN_SIZE, 0, 21, 0.05, 1.0);
+  AddFloat32Tensor(Tensors, 'cls.norm.bias', HIDDEN_SIZE, 0, 22, 0.05, 0.0);
+  AddQ8MatrixTensor(Tensors, 'cls.weight', HIDDEN_SIZE, HIDDEN_SIZE, 23, 0.2);
+  AddFloat32Tensor(Tensors, 'cls.bias', HIDDEN_SIZE, 0, 24, 0.05, 0.0);
+  AddBFloat16Tensor(Tensors, 'cls.output.weight', HIDDEN_SIZE, 0, 25, 0.3);
   AddFloat32Tensor(Tensors, 'cls.output.bias', 1, 0, 26, 0.05, 0.0);
 
-  // Encoder layers 0..1 (layer 0 has no attn_norm, layer 1 has local SWA)
-  for I := 0 to ENC_LAYERS - 1 do
+  // Encoder layers 0..1: mix Q8_0, F16, and BF16 layer matrices to exercise
+  // every Metal upload/dequant path.
+  for I := 0 to ENCODER_LAYER_COUNT - 1 do
   begin
     Prefix := UTF8String('blk.' + IntToStr(I) + '.');
     if I > 0 then
-      AddFloat32Tensor(Tensors, Prefix + 'attn_norm.weight', HIDDEN, 0,
+      AddFloat32Tensor(Tensors, Prefix + 'attn_norm.weight', HIDDEN_SIZE, 0,
         100 + I, 0.05, 1.0);
-    AddQ8MatrixTensor(Tensors, Prefix + 'attn_qkv.weight', HIDDEN, 3 * HIDDEN,
-      110 + I, 0.15);
-    AddQ8MatrixTensor(Tensors, Prefix + 'attn_output.weight', HIDDEN, HIDDEN,
-      120 + I, 0.15);
-    AddFloat32Tensor(Tensors, Prefix + 'ffn_norm.weight', HIDDEN, 0,
+    AddQ8MatrixTensor(Tensors, Prefix + 'attn_qkv.weight', HIDDEN_SIZE,
+      3 * HIDDEN_SIZE, 110 + I, 0.15);
+    if I = 0 then
+      AddFloat16MatrixTensor(Tensors, Prefix + 'attn_output.weight',
+        HIDDEN_SIZE, HIDDEN_SIZE, 120 + I, 0.15)
+    else
+      AddBFloat16Tensor(Tensors, Prefix + 'attn_output.weight',
+        HIDDEN_SIZE, HIDDEN_SIZE, 120 + I, 0.15);
+    AddFloat32Tensor(Tensors, Prefix + 'ffn_norm.weight', HIDDEN_SIZE, 0,
       130 + I, 0.05, 1.0);
-    AddQ8MatrixTensor(Tensors, Prefix + 'ffn_up.weight', HIDDEN, 2 * ENC_INTER,
-      140 + I, 0.15);
-    AddQ8MatrixTensor(Tensors, Prefix + 'ffn_down.weight', ENC_INTER, HIDDEN,
-      150 + I, 0.15);
+    AddQ8MatrixTensor(Tensors, Prefix + 'ffn_up.weight', HIDDEN_SIZE,
+      2 * ENCODER_INTERMEDIATE_SIZE, 140 + I, 0.15);
+    AddQ8MatrixTensor(Tensors, Prefix + 'ffn_down.weight',
+      ENCODER_INTERMEDIATE_SIZE, HIDDEN_SIZE, 150 + I, 0.15);
   end;
 
-  // Decision layer 2 (full Pre-LN with biases, ReLU FFN)
+  // Decision layer 2 (full Pre-LN with biases, ReLU FFN).
   Prefix := 'blk.2.';
-  AddFloat32Tensor(Tensors, Prefix + 'attn_norm.weight', HIDDEN, 0, 201, 0.05, 1.0);
-  AddFloat32Tensor(Tensors, Prefix + 'attn_norm.bias', HIDDEN, 0, 202, 0.05, 0.0);
-  AddQ8MatrixTensor(Tensors, Prefix + 'attn_qkv.weight', HIDDEN, 3 * HIDDEN, 203, 0.15);
-  AddFloat32Tensor(Tensors, Prefix + 'attn_qkv.bias', 3 * HIDDEN, 0, 204, 0.05, 0.0);
-  AddQ8MatrixTensor(Tensors, Prefix + 'attn_output.weight', HIDDEN, HIDDEN, 205, 0.15);
-  AddFloat32Tensor(Tensors, Prefix + 'attn_output.bias', HIDDEN, 0, 206, 0.05, 0.0);
-  AddFloat32Tensor(Tensors, Prefix + 'ffn_norm.weight', HIDDEN, 0, 207, 0.05, 1.0);
-  AddFloat32Tensor(Tensors, Prefix + 'ffn_norm.bias', HIDDEN, 0, 208, 0.05, 0.0);
-  AddQ8MatrixTensor(Tensors, Prefix + 'ffn_up.weight', HIDDEN, DEC_INTER, 209, 0.15);
-  AddFloat32Tensor(Tensors, Prefix + 'ffn_up.bias', DEC_INTER, 0, 210, 0.05, 0.0);
-  AddQ8MatrixTensor(Tensors, Prefix + 'ffn_down.weight', DEC_INTER, HIDDEN, 211, 0.15);
-  AddFloat32Tensor(Tensors, Prefix + 'ffn_down.bias', HIDDEN, 0, 212, 0.05, 0.0);
+  AddFloat32Tensor(Tensors, Prefix + 'attn_norm.weight', HIDDEN_SIZE, 0,
+    201, 0.05, 1.0);
+  AddFloat32Tensor(Tensors, Prefix + 'attn_norm.bias', HIDDEN_SIZE, 0,
+    202, 0.05, 0.0);
+  AddQ8MatrixTensor(Tensors, Prefix + 'attn_qkv.weight', HIDDEN_SIZE,
+    3 * HIDDEN_SIZE, 203, 0.15);
+  AddFloat32Tensor(Tensors, Prefix + 'attn_qkv.bias', 3 * HIDDEN_SIZE, 0,
+    204, 0.05, 0.0);
+  AddQ8MatrixTensor(Tensors, Prefix + 'attn_output.weight', HIDDEN_SIZE,
+    HIDDEN_SIZE, 205, 0.15);
+  AddFloat32Tensor(Tensors, Prefix + 'attn_output.bias', HIDDEN_SIZE, 0,
+    206, 0.05, 0.0);
+  AddFloat32Tensor(Tensors, Prefix + 'ffn_norm.weight', HIDDEN_SIZE, 0,
+    207, 0.05, 1.0);
+  AddFloat32Tensor(Tensors, Prefix + 'ffn_norm.bias', HIDDEN_SIZE, 0,
+    208, 0.05, 0.0);
+  AddQ8MatrixTensor(Tensors, Prefix + 'ffn_up.weight', HIDDEN_SIZE,
+    DECISION_INTERMEDIATE_SIZE, 209, 0.15);
+  AddFloat32Tensor(Tensors, Prefix + 'ffn_up.bias', DECISION_INTERMEDIATE_SIZE,
+    0, 210, 0.05, 0.0);
+  AddQ8MatrixTensor(Tensors, Prefix + 'ffn_down.weight',
+    DECISION_INTERMEDIATE_SIZE, HIDDEN_SIZE, 211, 0.15);
+  AddFloat32Tensor(Tensors, Prefix + 'ffn_down.bias', HIDDEN_SIZE, 0,
+    212, 0.05, 0.0);
 
   OffsetCursor := 0;
   for I := 0 to High(Tensors) do
@@ -269,130 +374,73 @@ begin
     VocabTokens[I] := UTF8String(AnsiChar(Ord('a') + (I - 5)));
 
   Result := TMemoryStream.Create;
-  // Header: magic, version 3, tensor count, 23 KV metadata entries
+  KVCount := 0;
   WriteUInt32(Result, $46554747);
   WriteUInt32(Result, 3);
   WriteUInt64(Result, UInt64(Length(Tensors)));
-  WriteUInt64(Result, 23);
+  WriteUInt64(Result, 0);
 
-  WriteGGUFStr(Result, 'general.architecture');
-  WriteUInt32(Result, Ord(gvtString));
-  WriteGGUFStr(Result, 'modern-bert');
+  WriteKVString(Result, KVCount, 'general.architecture', 'modern-bert');
+  WriteKVString(Result, KVCount, 'general.name', 'SyntheticLaya');
+  WriteKVString(Result, KVCount, 'modern-bert.decision.type', 'laya');
+  WriteKVUInt32(Result, KVCount, 'modern-bert.vocab_size', VOCAB_SIZE);
+  WriteKVUInt32(Result, KVCount, 'modern-bert.embedding_length', HIDDEN_SIZE);
+  WriteKVUInt32(Result, KVCount, 'modern-bert.block_count', TOTAL_LAYER_COUNT);
+  WriteKVUInt32(Result, KVCount, 'modern-bert.decision.block_count',
+    DECISION_LAYER_COUNT);
+  WriteKVUInt32(Result, KVCount, 'modern-bert.attention.head_count', HEAD_COUNT);
 
-  WriteGGUFStr(Result, 'general.name');
-  WriteUInt32(Result, Ord(gvtString));
-  WriteGGUFStr(Result, 'SyntheticLaya');
-
-  WriteGGUFStr(Result, 'modern-bert.decision.type');
-  WriteUInt32(Result, Ord(gvtString));
-  WriteGGUFStr(Result, 'laya');
-
-  WriteGGUFStr(Result, 'modern-bert.vocab_size');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, VOCAB_SIZE);
-
-  WriteGGUFStr(Result, 'modern-bert.embedding_length');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, HIDDEN);
-
-  WriteGGUFStr(Result, 'modern-bert.block_count');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, TOTAL_LAYERS);
-
-  WriteGGUFStr(Result, 'modern-bert.decision.block_count');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, DEC_LAYERS);
-
-  WriteGGUFStr(Result, 'modern-bert.attention.head_count');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, HEADS);
-
-  WriteGGUFStr(Result, 'modern-bert.feed_forward_length');
+  WriteGGUFString(Result, 'modern-bert.feed_forward_length');
   WriteUInt32(Result, Ord(gvtArray));
   WriteUInt32(Result, Ord(gvtInt32));
-  WriteUInt64(Result, TOTAL_LAYERS);
-  WriteUInt32(Result, ENC_INTER);
-  WriteUInt32(Result, ENC_INTER);
-  WriteUInt32(Result, DEC_INTER);
+  WriteUInt64(Result, TOTAL_LAYER_COUNT);
+  WriteUInt32(Result, ENCODER_INTERMEDIATE_SIZE);
+  WriteUInt32(Result, ENCODER_INTERMEDIATE_SIZE);
+  WriteUInt32(Result, DECISION_INTERMEDIATE_SIZE);
+  Inc(KVCount);
 
-  WriteGGUFStr(Result, 'modern-bert.context_length');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, 512);
+  WriteKVUInt32(Result, KVCount, 'modern-bert.context_length', 512);
+  WriteKVUInt32(Result, KVCount, 'modern-bert.decision.max_head_tokens', 192);
+  WriteKVFloat32(Result, KVCount, 'modern-bert.attention.layer_norm_epsilon',
+    1e-5);
+  // Non-default RoPE thetas and small sliding window (8) so metadata loading
+  // and local window masking are actively exercised.
+  WriteKVFloat32(Result, KVCount, 'modern-bert.rope.freq_base', 50000.0);
+  WriteKVFloat32(Result, KVCount, 'modern-bert.rope.freq_base_swa', 2500.0);
+  WriteKVUInt32(Result, KVCount, 'modern-bert.attention.sliding_window', 8);
+  WriteKVUInt32(Result, KVCount, 'modern-bert.attention.sliding_window_pattern',
+    3);
+  WriteKVFloat32(Result, KVCount, 'modern-bert.decision.temperature.choice',
+    1.5);
+  WriteKVString(Result, KVCount, 'tokenizer.ggml.model', 'gpt2');
 
-  WriteGGUFStr(Result, 'modern-bert.decision.max_head_tokens');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, 192);
-
-  WriteGGUFStr(Result, 'modern-bert.attention.layer_norm_epsilon');
-  WriteUInt32(Result, Ord(gvtFloat32));
-  WriteFloat32(Result, 1e-5);
-
-  WriteGGUFStr(Result, 'modern-bert.rope.freq_base');
-  WriteUInt32(Result, Ord(gvtFloat32));
-  WriteFloat32(Result, 160000.0);
-
-  WriteGGUFStr(Result, 'modern-bert.rope.freq_base_swa');
-  WriteUInt32(Result, Ord(gvtFloat32));
-  WriteFloat32(Result, 10000.0);
-
-  WriteGGUFStr(Result, 'modern-bert.attention.sliding_window');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, 128);
-
-  WriteGGUFStr(Result, 'modern-bert.attention.sliding_window_pattern');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, 3);
-
-  WriteGGUFStr(Result, 'modern-bert.decision.temperature.choice');
-  WriteUInt32(Result, Ord(gvtFloat32));
-  WriteFloat32(Result, 1.5);
-
-  WriteGGUFStr(Result, 'tokenizer.ggml.model');
-  WriteUInt32(Result, Ord(gvtString));
-  WriteGGUFStr(Result, 'gpt2');
-
-  WriteGGUFStr(Result, 'tokenizer.ggml.tokens');
+  WriteGGUFString(Result, 'tokenizer.ggml.tokens');
   WriteUInt32(Result, Ord(gvtArray));
   WriteUInt32(Result, Ord(gvtString));
   WriteUInt64(Result, VOCAB_SIZE);
   for I := 0 to VOCAB_SIZE - 1 do
-    WriteGGUFStr(Result, VocabTokens[I]);
+    WriteGGUFString(Result, VocabTokens[I]);
+  Inc(KVCount);
 
-  WriteGGUFStr(Result, 'tokenizer.ggml.merges');
+  WriteGGUFString(Result, 'tokenizer.ggml.merges');
   WriteUInt32(Result, Ord(gvtArray));
   WriteUInt32(Result, Ord(gvtString));
   WriteUInt64(Result, 0);
+  Inc(KVCount);
 
-  WriteGGUFStr(Result, 'tokenizer.ggml.bos_token_id');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, 1);
+  WriteKVUInt32(Result, KVCount, 'tokenizer.ggml.bos_token_id', 1);
+  WriteKVUInt32(Result, KVCount, 'tokenizer.ggml.eos_token_id', 2);
+  WriteKVUInt32(Result, KVCount, 'tokenizer.ggml.padding_token_id', 3);
+  WriteKVUInt32(Result, KVCount, 'tokenizer.ggml.mask_token_id', 4);
+  WriteKVUInt32(Result, KVCount, 'tokenizer.ggml.unknown_token_id', 0);
 
-  WriteGGUFStr(Result, 'tokenizer.ggml.eos_token_id');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, 2);
-
-  WriteGGUFStr(Result, 'tokenizer.ggml.padding_token_id');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, 3);
-
-  // Wait: add mask & unknown keys too -> 25 KV entries! Patch KV count below.
-  WriteGGUFStr(Result, 'tokenizer.ggml.mask_token_id');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, 4);
-
-  WriteGGUFStr(Result, 'tokenizer.ggml.unknown_token_id');
-  WriteUInt32(Result, Ord(gvtUInt32));
-  WriteUInt32(Result, 0);
-
-  // Patch exact KV count (25) at offset 16
   Result.Position := 16;
-  WriteUInt64(Result, 25);
+  WriteUInt64(Result, KVCount);
   Result.Position := Result.Size;
 
-  // Tensor directory
   for I := 0 to High(Tensors) do
   begin
-    WriteGGUFStr(Result, Tensors[I].Name);
+    WriteGGUFString(Result, Tensors[I].Name);
     WriteUInt32(Result, Tensors[I].DimensionCount);
     WriteUInt64(Result, Tensors[I].Dimensions[0]);
     if Tensors[I].DimensionCount > 1 then
@@ -411,6 +459,19 @@ begin
   Result.Position := 0;
 end;
 
+function BuildStandardQuestions: TTaktQuestionArray;
+begin
+  Result := nil;
+  SetLength(Result, 3);
+  Result[0] := TaktCreateChoiceQuestion('bucket', 'pick', [
+    TaktCreateOption('alpha', 'abc'),
+    TaktCreateOption('beta', 'def'),
+    TaktCreateOption('gamma', 'ghi')
+  ]);
+  Result[1] := TaktCreateScoreQuestion('rank', 'score', ['low', 'high']);
+  Result[2] := TaktCreateNoulQuestion('flag', 'holds');
+end;
+
 procedure TLayaSuite.TestSyntheticLayaCPUForwardAndBatch;
 var
   Stream: TMemoryStream;
@@ -419,8 +480,8 @@ var
   Questions: TTaktQuestionArray;
   Decision: TTaktDecisionResult;
   Items: TTaktBatchItemArray;
-  BatchRes: TTaktBatchResult;
-  ProbSum: Double;
+  BatchResult: TTaktBatchResult;
+  ProbabilitySum: Double;
 begin
   Stream := BuildSyntheticLayaGGUFStream;
   try
@@ -431,35 +492,41 @@ begin
     Expect<Integer>(Model.Info.LayerCount).ToBe(3);
 
     Engine := Model.CreateEngine;
-    SetLength(Questions, 3);
-    Questions[0] := TaktCreateChoiceQuestion('bucket', 'pick', [
-      TaktCreateOption('alpha', 'abc'),
-      TaktCreateOption('beta', 'def'),
-      TaktCreateOption('gamma', 'ghi')
-    ]);
-    Questions[1] := TaktCreateScoreQuestion('rank', 'score', ['low', 'high']);
-    Questions[2] := TaktCreateNoulQuestion('flag', 'holds');
+    Questions := BuildStandardQuestions;
 
     Decision := Engine.Decide('abcdefghi', Questions);
     Expect<Boolean>(Decision.Ok).ToBe(True);
     Expect<Integer>(Length(Decision.Answers)).ToBe(3);
     Expect<Boolean>(Decision.Usage.InputTokens > 15).ToBe(True);
 
-    ProbSum := Decision.Answers[0].Probabilities[0].Probability +
+    ProbabilitySum := Decision.Answers[0].Probabilities[0].Probability +
       Decision.Answers[0].Probabilities[1].Probability +
       Decision.Answers[0].Probabilities[2].Probability;
-    Expect<Boolean>(Abs(ProbSum - 1.0) < 1e-6).ToBe(True);
+    Expect<Boolean>(Abs(ProbabilitySum - 1.0) < 1e-6).ToBe(True);
+
+    // Pinned golden outputs verified independently against a pure-Python
+    // ModernBERT + DecisionHead reference implementation on this exact fixture.
+    Expect<string>(string(Decision.Answers[0].ChoiceKey)).ToBe('beta');
+    Expect<Boolean>(
+      Abs(Decision.Answers[0].Probabilities[0].Probability - 0.310315) < 1e-4
+    ).ToBe(True);
+    Expect<Boolean>(
+      Abs(Decision.Answers[0].Probabilities[1].Probability - 0.415733) < 1e-4
+    ).ToBe(True);
+    Expect<Boolean>(
+      Abs(Decision.Answers[0].Probabilities[2].Probability - 0.273952) < 1e-4
+    ).ToBe(True);
 
     SetLength(Items, 2);
-    Items[0].State := 'abcdefghijklmnop';
+    Items[0].State := 'ab';
     Items[0].Questions := Questions;
-    Items[1].State := 'ab';
+    Items[1].State := 'abcdefghijklmnop';
     Items[1].Questions := Questions;
-    BatchRes := Engine.DecideBatch(Items);
-    Expect<Boolean>(BatchRes.Ok).ToBe(True);
-    Expect<Integer>(Length(BatchRes.Results)).ToBe(2);
-    Expect<Boolean>(BatchRes.Results[0].Usage.InputTokens >
-      BatchRes.Results[1].Usage.InputTokens).ToBe(True);
+    BatchResult := Engine.DecideBatch(Items);
+    Expect<Boolean>(BatchResult.Ok).ToBe(True);
+    Expect<Integer>(Length(BatchResult.Results)).ToBe(2);
+    Expect<Boolean>(BatchResult.Results[1].Usage.InputTokens >
+      BatchResult.Results[0].Usage.InputTokens).ToBe(True);
   finally
     Stream.Free;
   end;
@@ -475,13 +542,10 @@ var
   Questions: TTaktQuestionArray;
   CPUResult: TTaktDecisionResult;
   MetalResult: TTaktDecisionResult;
-  QIndex: Integer;
-  PIndex: Integer;
-  Diff: Double;
+  QuestionIndex: Integer;
+  ProbabilityIndex: Integer;
+  Difference: Double;
 begin
-  if not TTaktMetalContext.IsAvailable then
-    Exit;
-
   Stream := BuildSyntheticLayaGGUFStream;
   try
     CPUModel := TTaktLayaModel.CreateFromStream(Stream, tlbCPU, False);
@@ -491,32 +555,45 @@ begin
 
     CPUEngine := CPUModel.CreateEngine;
     MetalEngine := MetalModel.CreateEngine;
-
-    SetLength(Questions, 3);
-    Questions[0] := TaktCreateChoiceQuestion('bucket', 'pick', [
-      TaktCreateOption('alpha', 'abc'),
-      TaktCreateOption('beta', 'def'),
-      TaktCreateOption('gamma', 'ghi')
-    ]);
-    Questions[1] := TaktCreateScoreQuestion('rank', 'score', ['low', 'high']);
-    Questions[2] := TaktCreateNoulQuestion('flag', 'holds');
+    Questions := BuildStandardQuestions;
 
     CPUResult := CPUEngine.Decide('abcdefghi', Questions);
     MetalResult := MetalEngine.Decide('abcdefghi', Questions);
 
     Expect<Boolean>(CPUResult.Ok).ToBe(True);
     Expect<Boolean>(MetalResult.Ok).ToBe(True);
-    for QIndex := 0 to High(Questions) do
+    for QuestionIndex := 0 to High(Questions) do
     begin
-      Expect<string>(string(MetalResult.Answers[QIndex].ChoiceKey))
-        .ToBe(string(CPUResult.Answers[QIndex].ChoiceKey));
-      for PIndex := 0 to High(CPUResult.Answers[QIndex].Probabilities) do
+      Expect<string>(string(MetalResult.Answers[QuestionIndex].ChoiceKey))
+        .ToBe(string(CPUResult.Answers[QuestionIndex].ChoiceKey));
+      for ProbabilityIndex := 0 to High(CPUResult.Answers[QuestionIndex].Probabilities) do
       begin
-        Diff := Abs(MetalResult.Answers[QIndex].Probabilities[PIndex].Probability
-          - CPUResult.Answers[QIndex].Probabilities[PIndex].Probability);
-        Expect<Boolean>(Diff < 1e-2).ToBe(True);
+        Difference := Abs(
+          MetalResult.Answers[QuestionIndex].Probabilities[ProbabilityIndex].Probability -
+          CPUResult.Answers[QuestionIndex].Probabilities[ProbabilityIndex].Probability);
+        Expect<Boolean>(Difference < 1e-2).ToBe(True);
       end;
     end;
+  finally
+    Stream.Free;
+  end;
+end;
+
+procedure TLayaSuite.TestMalformedTensorShapeRejected;
+var
+  Stream: TMemoryStream;
+  Raised: Boolean;
+begin
+  Stream := BuildSyntheticLayaGGUFStream(True);
+  try
+    Raised := False;
+    try
+      TTaktLayaModel.CreateFromStream(Stream, tlbCPU, False);
+    except
+      on Exception do
+        Raised := True;
+    end;
+    Expect<Boolean>(Raised).ToBe(True);
   finally
     Stream.Free;
   end;
@@ -548,10 +625,16 @@ end;
 
 procedure TLayaSuite.SetupTests;
 begin
-  Test('synthetic Laya Q8_0 GGUF runs end-to-end on CPU reference backend',
+  Test('synthetic Laya Q8_0/F16/BF16 GGUF runs end-to-end on CPU reference backend',
     TestSyntheticLayaCPUForwardAndBatch);
-  Test('synthetic Laya Q8_0 GGUF on Metal MPS matches CPU reference',
-    TestSyntheticLayaMetalMatchesCPU);
+  if TTaktMetalContext.IsAvailable then
+    Test('synthetic Laya head_dim=64 GGUF on Metal MPS matches CPU reference',
+      TestSyntheticLayaMetalMatchesCPU)
+  else
+    Skip('synthetic Laya head_dim=64 GGUF on Metal MPS matches CPU reference',
+      TestSyntheticLayaMetalMatchesCPU, 'Metal GPU unavailable on this platform');
+  Test('malformed GGUF tensor shape is rejected on load',
+    TestMalformedTensorShapeRejected);
   Test('unloaded Laya model safely refuses subsequent calls',
     TestUnloadRefusesSubsequentDecide);
 end;
