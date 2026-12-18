@@ -30,7 +30,7 @@ jobs:
         include:
           - display: linux-x64
             runner: ubuntu-24.04
-            lwpt_asset: lwpt-0.10.1-linux-x86_64
+            lwpt_asset: lwpt-0.10.1-linux-x64
           - display: macos-arm64
             runner: macos-latest
             lwpt_asset: lwpt-0.10.1-macos-arm64
