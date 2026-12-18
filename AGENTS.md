@@ -9,7 +9,7 @@
 - **No `objcclass` declarations** in macOS Metal/MPS bindings — call Apple frameworks through `objc_msgSend` (matching `lantaarn`) so modern macOS links cleanly without `-ld_classic`.
 - **Zero-network core library:** units under `source/units/` must never open sockets or download model weights; network fetch belongs only in `source/apps/takt.pas`.
 - **Embedded shaders:** keep MSL compute shader sources embedded in Pascal units (`newLibraryWithSource:`) so `lwpt` hosts and `libtakt.dylib` remain single-artifact embeddable with no sidecar `.metallib`.
-- **Policy stays in the host:** `IDecisionEngine` returns raw calibrated probabilities, entropy confidence, `act_probability`, and token usage; never bake application-specific `auto`/`review` routing into the engine.
+- **Policy stays in the host:** `IDecisionEngine` returns raw calibrated probabilities, entropy confidence, optional `act_probability` (when the loaded checkpoint includes an act head; omitted by `Laya-GGUF`), and token usage; never bake application-specific `auto`/`review` routing into the engine.
 - **Code style:** follow [docs/code-style.md](docs/code-style.md) (`T`/`I`/`E`/`F`/`A` prefixes, full-word PascalCase, preserve uppercase initialisms like `GGUF`, `MPS`, `FPC`, `ABI`, `JSON`).
 
 ## Governance & docs
