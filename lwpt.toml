@@ -1,0 +1,35 @@
+# takt — embeddable FreePascal decision engine and specialised model loaders.
+# Built, tested, formatted, and analysed via lwpt.
+
+[package]
+name = "takt"
+version = "0.1.0"
+units = ["source/units"]
+
+[compiler]
+default = "pinned"
+
+[compiler.profiles.pinned]
+driver = "fpc"
+version = "3.3.1"
+
+[format]
+exclude = [".lwpt/**"]
+
+[dependencies]
+# Dev-time only: core takt runtime units use only FPC RTL and macOS system
+# frameworks (Metal + MetalPerformanceShaders), with zero third-party runtime
+# dependencies.
+testing = { source = "frostney/lwpt", version = "^0.10.0", include = ["packages/testing/**"], exclude = ["**/*.Test.pas"] }
+
+[build]
+takt = { source = "source/apps/takt.pas", output = "build/takt" }
+
+[health]
+max-file-cyclomatic = 120
+max-file-cognitive = 150
+max-routine-cyclomatic = 30
+max-routine-cognitive = 40
+
+[duplication]
+maximum-percent = 3

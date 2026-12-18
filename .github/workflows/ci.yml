@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+env:
+  LWPT_VERSION: "0.10.1"
+  FPC_VERSION: "3.3.1-b17"
+
+jobs:
+  verify:
+    name: ${{ matrix.display }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - display: linux-x64
+            runner: ubuntu-24.04
+            lwpt_asset: lwpt-0.10.1-linux-x86_64
+          - display: macos-arm64
+            runner: macos-latest
+            lwpt_asset: lwpt-0.10.1-macos-arm64
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install FPC
+        uses: frostney/fpc-toolchain@1b4efeeddbbcdfc662e29b98695a69660751cdad # v1
+        with:
+          version: ${{ env.FPC_VERSION }}
+
+      - name: Verify FPC version
+        run: |
+          set -euo pipefail
+          FPC_BUILD="$(fpc -iW | tr -d '\r')"
+          if [ "$FPC_BUILD" != "${FPC_VERSION/-b/+}" ]; then
+            echo "::error::Expected FPC ${FPC_VERSION/-b/+}, got ${FPC_BUILD}"
+            exit 1
+          fi
+
+      - name: Install lwpt (checksum-verified)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          BASE="https://github.com/frostney/lwpt/releases/download/${LWPT_VERSION}"
+          curl -fsSLO "${BASE}/${{ matrix.lwpt_asset }}.tar.gz"
+          curl -fsSLO "${BASE}/lwpt-${LWPT_VERSION}-checksums.txt"
+          if command -v sha256sum >/dev/null 2>&1; then
+            grep "${{ matrix.lwpt_asset }}.tar.gz" "lwpt-${LWPT_VERSION}-checksums.txt" | sha256sum -c -
+          else
+            grep "${{ matrix.lwpt_asset }}.tar.gz" "lwpt-${LWPT_VERSION}-checksums.txt" | shasum -a 256 -c -
+          fi
+          tar -xzf "${{ matrix.lwpt_asset }}.tar.gz"
+          echo "$RUNNER_TEMP/${{ matrix.lwpt_asset }}" >> "$GITHUB_PATH"
+
+      - name: lwpt install
+        run: lwpt install --frozen
+
+      - name: Format, agents, health, and duplication gates
+        run: |
+          set -euo pipefail
+          lwpt format --check
+          lwpt agents --check
+          lwpt health
+          lwpt duplication
+
+      - name: Build and test
+        run: |
+          set -euo pipefail
+          lwpt build
+          lwpt test

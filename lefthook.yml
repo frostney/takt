@@ -1,0 +1,19 @@
+min_version: 1.5.0
+
+pre-commit:
+  parallel: false
+
+  commands:
+    format:
+      glob: "*.{pas,inc,dpr,toml}"
+      run: ${TAKT_LWPT:-lwpt} format
+      stage_fixed: true
+      fail_text: |
+        lwpt format failed. Inspect the output above or install lwpt (see docs/quick-start.md).
+
+    agents:
+      glob: "*.{pas,toml,md}"
+      run: ${TAKT_LWPT:-lwpt} agents
+      stage_fixed: true
+      fail_text: |
+        lwpt agents failed. Regenerate the AGENTS.md command block with `lwpt agents`.
