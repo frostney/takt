@@ -23,7 +23,6 @@ function TaktSingleToHalf(const AValue: Single): UInt16;
 function TaktBFloat16ToSingle(const ABFloat: UInt16): Single; inline;
 function TaktGGMLTensorByteSize(const ATensorType: UInt32;
   const AElementCount: Int64): Int64;
-function TaktGGMLTensorTypeName(const ATensorType: UInt32): UTF8String;
 procedure TaktDequantizeQ8_0ToSingle(const ASource: PByte;
   const ADestination: PSingle; const AElementCount: Int64);
 
@@ -31,6 +30,15 @@ implementation
 
 uses
   SysUtils;
+
+function SafeMultiplyInt64(const ALeft, ARight: Int64): Int64;
+begin
+  if (ALeft < 0) or (ARight < 0) then
+    raise Exception.Create('Tensor byte size cannot be negative');
+  if (ALeft > 0) and (ARight > High(Int64) div ALeft) then
+    raise Exception.Create('Tensor byte size overflow');
+  Result := ALeft * ARight;
+end;
 
 function TaktBFloat16ToSingle(const ABFloat: UInt16): Single;
 var
@@ -75,81 +83,100 @@ begin
   Result := PSingle(@Bits)^;
 end;
 
+function RoundShiftRightEven(const AValue: UInt32;
+  const AShift: Integer): UInt32;
+var
+  HalfBit: UInt32;
+  RemainderMask: UInt32;
+  Remainder: UInt32;
+begin
+  HalfBit := UInt32(1) shl (AShift - 1);
+  RemainderMask := (UInt32(1) shl AShift) - 1;
+  Remainder := AValue and RemainderMask;
+  Result := AValue shr AShift;
+  if (Remainder > HalfBit) or
+    ((Remainder = HalfBit) and ((Result and 1) <> 0)) then
+    Inc(Result);
+end;
+
 function TaktSingleToHalf(const AValue: Single): UInt16;
 var
   Bits: UInt32;
   Sign: UInt16;
+  RawExponent: UInt32;
   Exponent: Integer;
   Mantissa: UInt32;
+  Rounded: UInt32;
 begin
   Bits := PUInt32(@AValue)^;
   Sign := UInt16((Bits shr 16) and $8000);
-  Exponent := Integer((Bits shr 23) and $FF) - 127 + 15;
+  RawExponent := (Bits shr 23) and $FF;
   Mantissa := Bits and $007FFFFF;
 
+  if RawExponent = $FF then
+  begin
+    if Mantissa <> 0 then
+      Exit(Sign or $7E00 or UInt16(Mantissa shr 13));
+    Exit(Sign or $7C00);
+  end;
+
+  Exponent := Integer(RawExponent) - 127 + 15;
   if Exponent <= 0 then
   begin
     if Exponent < -10 then
       Exit(Sign);
-    Mantissa := (Mantissa or $00800000) shr (1 - Exponent);
-    Exit(Sign or UInt16((Mantissa + $1000) shr 13));
+    Rounded := RoundShiftRightEven(Mantissa or $00800000, 14 - Exponent);
+    Exit(Sign or UInt16(Rounded));
   end;
   if Exponent >= 31 then
-  begin
-    if (Bits and $7F800000) = $7F800000 then
-      Exit(Sign or $7C00 or UInt16(Mantissa shr 13));
     Exit(Sign or $7C00);
-  end;
 
-  Mantissa := Mantissa + $1000;
-  if (Mantissa and $00800000) <> 0 then
+  Rounded := RoundShiftRightEven(Mantissa, 13);
+  if Rounded >= $0400 then
   begin
-    Mantissa := 0;
+    Rounded := 0;
     Inc(Exponent);
     if Exponent >= 31 then
       Exit(Sign or $7C00);
   end;
-  Result := Sign or UInt16(Exponent shl 10) or UInt16(Mantissa shr 13);
+  Result := Sign or UInt16(Exponent shl 10) or UInt16(Rounded);
+end;
+
+function BlockQuantByteSize(const AElementCount, ABlockElements,
+  ABlockBytes: Int64): Int64;
+begin
+  if (AElementCount mod ABlockElements) <> 0 then
+    raise Exception.CreateFmt(
+      'Quantized tensor element count %d is not divisible by block size %d',
+      [AElementCount, ABlockElements]);
+  Result := SafeMultiplyInt64(AElementCount div ABlockElements, ABlockBytes);
 end;
 
 function TaktGGMLTensorByteSize(const ATensorType: UInt32;
   const AElementCount: Int64): Int64;
 begin
+  if AElementCount < 0 then
+    raise Exception.Create('Tensor element count cannot be negative');
   case ATensorType of
     GGML_TYPE_F32:
-      Result := AElementCount * 4;
+      Result := SafeMultiplyInt64(AElementCount, 4);
     GGML_TYPE_F16, GGML_TYPE_BF16:
-      Result := AElementCount * 2;
+      Result := SafeMultiplyInt64(AElementCount, 2);
     GGML_TYPE_Q8_0:
-      Result := (AElementCount div Q8_0_BLOCK_ELEMENTS) * Q8_0_BLOCK_BYTES;
+      Result := BlockQuantByteSize(AElementCount, Q8_0_BLOCK_ELEMENTS,
+        Q8_0_BLOCK_BYTES);
     GGML_TYPE_Q4_0:
-      Result := (AElementCount div 32) * 18;
+      Result := BlockQuantByteSize(AElementCount, 32, 18);
     GGML_TYPE_Q4_1:
-      Result := (AElementCount div 32) * 20;
+      Result := BlockQuantByteSize(AElementCount, 32, 20);
     GGML_TYPE_Q5_0:
-      Result := (AElementCount div 32) * 22;
+      Result := BlockQuantByteSize(AElementCount, 32, 22);
     GGML_TYPE_Q5_1:
-      Result := (AElementCount div 32) * 24;
+      Result := BlockQuantByteSize(AElementCount, 32, 24);
     GGML_TYPE_Q8_1:
-      Result := (AElementCount div 32) * 36;
+      Result := BlockQuantByteSize(AElementCount, 32, 36);
   else
     raise Exception.CreateFmt('Unsupported GGML tensor type %d', [ATensorType]);
-  end;
-end;
-
-function TaktGGMLTensorTypeName(const ATensorType: UInt32): UTF8String;
-begin
-  case ATensorType of
-    GGML_TYPE_F32:
-      Result := 'F32';
-    GGML_TYPE_F16:
-      Result := 'F16';
-    GGML_TYPE_Q8_0:
-      Result := 'Q8_0';
-    GGML_TYPE_BF16:
-      Result := 'BF16';
-  else
-    Result := UTF8String('GGML_' + IntToStr(ATensorType));
   end;
 end;
 
@@ -165,6 +192,13 @@ var
   QuantValue: ShortInt;
   OutOffset: Int64;
 begin
+  if (AElementCount < 0) or ((AElementCount mod Q8_0_BLOCK_ELEMENTS) <> 0) then
+    raise Exception.CreateFmt(
+      'Q8_0 element count %d must be a non-negative multiple of %d',
+      [AElementCount, Q8_0_BLOCK_ELEMENTS]);
+  if AElementCount = 0 then
+    Exit;
+
   BlockCount := AElementCount div Q8_0_BLOCK_ELEMENTS;
   for BlockIndex := 0 to BlockCount - 1 do
   begin

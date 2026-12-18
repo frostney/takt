@@ -22,9 +22,10 @@ type
     FAddedTokens: TTaktAddedTokenArray;
     FTokenToId: TDictionary<UTF8String, Int32>;
     FMergeRank: TDictionary<UTF8String, Int32>;
+    FChunkCache: TDictionary<UTF8String, TInt32Array>;
     FByteToUTF8: array[0..255] of UTF8String;
-    FBosTokenId: Int32;
-    FEosTokenId: Int32;
+    FBOSTokenId: Int32;
+    FEOSTokenId: Int32;
     FSepTokenId: Int32;
     FPadTokenId: Int32;
     FMaskTokenId: Int32;
@@ -35,16 +36,15 @@ type
     procedure ApplyMerges(var ASymbols: TUTF8StringArray);
     procedure EmitTokenId(const ATokenId: Int32; var AOutput: TInt32Array;
       var ACount: Integer);
-    procedure EmitSymbols(const ASymbols: TUTF8StringArray;
-      var AOutput: TInt32Array; var ACount: Integer);
+    function EncodePreToken(const AChunk: UTF8String): TInt32Array;
     procedure EncodePlainSegment(const ASegment: UTF8String;
       var AOutput: TInt32Array; var ACount: Integer);
     function TryMatchAddedToken(const AText: UTF8String;
-      const APosition: Integer; out AMatchLen: Integer;
+      const APosition: Integer; out AMatchLength: Integer;
       out ATokenId: Int32): Boolean;
   public
     constructor Create(const AVocab, AMerges: TUTF8StringArray;
-      const ABosId, AEosId, ASepId, APadId, AMaskId, AUnknownId: Int32;
+      const ABOSId, AEOSId, ASepId, APadId, AMaskId, AUnknownId: Int32;
       const ATokenTypes: TInt32Array = nil);
     constructor CreateFromGGUF(const AGGUF: TTaktGGUFFile);
     destructor Destroy; override;
@@ -54,15 +54,13 @@ type
     function TokenText(const AId: Int32): UTF8String;
     function VocabSize: Integer;
 
-    property BosTokenId: Int32 read FBosTokenId;
-    property EosTokenId: Int32 read FEosTokenId;
+    property BOSTokenId: Int32 read FBOSTokenId;
+    property EOSTokenId: Int32 read FEOSTokenId;
     property SepTokenId: Int32 read FSepTokenId;
     property PadTokenId: Int32 read FPadTokenId;
     property MaskTokenId: Int32 read FMaskTokenId;
     property UnknownTokenId: Int32 read FUnknownTokenId;
   end;
-
-function TaktSplitGPT2PreTokens(const AText: UTF8String): TUTF8StringArray;
 
 implementation
 
@@ -73,28 +71,37 @@ uses
 
 const
   GGUF_TOKEN_TYPE_USER_DEFINED = 4;
+  CHUNK_CACHE_MAX_ENTRIES = 8192;
 
-function TaktSplitGPT2PreTokens(const AText: UTF8String): TUTF8StringArray;
+procedure RequireTokenId(const AGGUF: TTaktGGUFFile; const AKey: UTF8String;
+  const AVocabSize: Integer; out AValue: UInt32);
 begin
-  Result := Takt.Tokenizer.Pre.TaktSplitGPT2PreTokens(AText);
+  if not AGGUF.TryGetUInt32(AKey, AValue) then
+    raise Exception.CreateFmt('GGUF missing required tokenizer key "%s"',
+      [string(AKey)]);
+  if Integer(AValue) >= AVocabSize then
+    raise Exception.CreateFmt(
+      'GGUF tokenizer key "%s" (%d) out of vocab range (%d)',
+      [string(AKey), AValue, AVocabSize]);
 end;
 
 procedure TTaktBPETokenizer.InitByteTable;
 var
-  B: Integer;
+  ByteIndex: Integer;
   ExtraCodePoint: UInt32;
   IsDirect: Boolean;
 begin
   ExtraCodePoint := 256;
-  for B := 0 to 255 do
+  for ByteIndex := 0 to 255 do
   begin
-    IsDirect := ((B >= 33) and (B <= 126)) or ((B >= 161) and (B <= 172)) or
-      ((B >= 174) and (B <= 255));
+    IsDirect := ((ByteIndex >= 33) and (ByteIndex <= 126)) or
+      ((ByteIndex >= 161) and (ByteIndex <= 172)) or
+      ((ByteIndex >= 174) and (ByteIndex <= 255));
     if IsDirect then
-      FByteToUTF8[B] := TaktEncodeCodePointUTF8(UInt32(B))
+      FByteToUTF8[ByteIndex] := TaktEncodeCodePointUTF8(UInt32(ByteIndex))
     else
     begin
-      FByteToUTF8[B] := TaktEncodeCodePointUTF8(ExtraCodePoint);
+      FByteToUTF8[ByteIndex] := TaktEncodeCodePointUTF8(ExtraCodePoint);
       Inc(ExtraCodePoint);
     end;
   end;
@@ -105,7 +112,7 @@ var
   I: Integer;
   J: Integer;
   Count: Integer;
-  Temp: TTaktAddedToken;
+  Candidate: TTaktAddedToken;
 begin
   SetLength(FAddedTokens, 0);
   if Length(ATokenTypes) = 0 then
@@ -126,19 +133,19 @@ begin
   // Sort descending by byte length so longest added token matches first.
   for I := 1 to High(FAddedTokens) do
   begin
-    Temp := FAddedTokens[I];
+    Candidate := FAddedTokens[I];
     J := I - 1;
-    while (J >= 0) and (Length(FAddedTokens[J].Text) < Length(Temp.Text)) do
+    while (J >= 0) and (Length(FAddedTokens[J].Text) < Length(Candidate.Text)) do
     begin
       FAddedTokens[J + 1] := FAddedTokens[J];
       Dec(J);
     end;
-    FAddedTokens[J + 1] := Temp;
+    FAddedTokens[J + 1] := Candidate;
   end;
 end;
 
 constructor TTaktBPETokenizer.Create(const AVocab, AMerges: TUTF8StringArray;
-  const ABosId, AEosId, ASepId, APadId, AMaskId, AUnknownId: Int32;
+  const ABOSId, AEOSId, ASepId, APadId, AMaskId, AUnknownId: Int32;
   const ATokenTypes: TInt32Array);
 var
   I: Integer;
@@ -146,8 +153,8 @@ begin
   inherited Create;
   InitByteTable;
   FVocab := AVocab;
-  FBosTokenId := ABosId;
-  FEosTokenId := AEosId;
+  FBOSTokenId := ABOSId;
+  FEOSTokenId := AEOSId;
   FSepTokenId := ASepId;
   FPadTokenId := APadId;
   FMaskTokenId := AMaskId;
@@ -161,46 +168,58 @@ begin
   for I := 0 to High(AMerges) do
     FMergeRank.AddOrSetValue(AMerges[I], Int32(I));
 
+  FChunkCache := TDictionary<UTF8String, TInt32Array>.Create;
   BuildAddedTokens(ATokenTypes);
 end;
 
 constructor TTaktBPETokenizer.CreateFromGGUF(const AGGUF: TTaktGGUFFile);
 var
+  ModelName: UTF8String;
   Vocab: TUTF8StringArray;
   Merges: TUTF8StringArray;
   TokenTypes: TInt32Array;
-  BosId: UInt32;
-  EosId: UInt32;
+  BOSId: UInt32;
+  EOSId: UInt32;
   SepId: UInt32;
   PadId: UInt32;
   MaskId: UInt32;
   UnknownId: UInt32;
 begin
+  if not AGGUF.TryGetString('tokenizer.ggml.model', ModelName) then
+    raise Exception.Create('GGUF missing tokenizer.ggml.model');
+  if ModelName <> 'gpt2' then
+    raise Exception.CreateFmt(
+      'Unsupported GGUF tokenizer model "%s" (expected "gpt2")',
+      [string(ModelName)]);
+
   if not AGGUF.TryGetStringArray('tokenizer.ggml.tokens', Vocab) then
     raise Exception.Create('GGUF missing tokenizer.ggml.tokens');
-  AGGUF.TryGetStringArray('tokenizer.ggml.merges', Merges);
+  if Length(Vocab) = 0 then
+    raise Exception.Create('GGUF tokenizer.ggml.tokens is empty');
+  if not AGGUF.TryGetStringArray('tokenizer.ggml.merges', Merges) then
+    raise Exception.Create('GGUF missing tokenizer.ggml.merges');
   AGGUF.TryGetInt32Array('tokenizer.ggml.token_type', TokenTypes);
 
-  if not AGGUF.TryGetUInt32('tokenizer.ggml.bos_token_id', BosId) then
-    BosId := 0;
-  if not AGGUF.TryGetUInt32('tokenizer.ggml.eos_token_id', EosId) then
-    EosId := BosId;
+  RequireTokenId(AGGUF, 'tokenizer.ggml.bos_token_id', Length(Vocab), BOSId);
+  RequireTokenId(AGGUF, 'tokenizer.ggml.eos_token_id', Length(Vocab), EOSId);
   if not AGGUF.TryGetUInt32('tokenizer.ggml.seperator_token_id', SepId) then
     if not AGGUF.TryGetUInt32('tokenizer.ggml.separator_token_id', SepId) then
-      SepId := EosId;
-  if not AGGUF.TryGetUInt32('tokenizer.ggml.padding_token_id', PadId) then
-    PadId := 0;
-  if not AGGUF.TryGetUInt32('tokenizer.ggml.mask_token_id', MaskId) then
-    MaskId := 0;
-  if not AGGUF.TryGetUInt32('tokenizer.ggml.unknown_token_id', UnknownId) then
-    UnknownId := 0;
+      SepId := EOSId;
+  if Integer(SepId) >= Length(Vocab) then
+    raise Exception.Create('GGUF separator token id out of vocab range');
+  RequireTokenId(AGGUF, 'tokenizer.ggml.padding_token_id', Length(Vocab),
+    PadId);
+  RequireTokenId(AGGUF, 'tokenizer.ggml.mask_token_id', Length(Vocab), MaskId);
+  RequireTokenId(AGGUF, 'tokenizer.ggml.unknown_token_id', Length(Vocab),
+    UnknownId);
 
-  Create(Vocab, Merges, Int32(BosId), Int32(EosId), Int32(SepId), Int32(PadId),
+  Create(Vocab, Merges, Int32(BOSId), Int32(EOSId), Int32(SepId), Int32(PadId),
     Int32(MaskId), Int32(UnknownId), TokenTypes);
 end;
 
 destructor TTaktBPETokenizer.Destroy;
 begin
+  FChunkCache.Free;
   FMergeRank.Free;
   FTokenToId.Free;
   inherited Destroy;
@@ -263,58 +282,69 @@ begin
   Inc(ACount);
 end;
 
-procedure TTaktBPETokenizer.EmitSymbols(const ASymbols: TUTF8StringArray;
-  var AOutput: TInt32Array; var ACount: Integer);
+function TTaktBPETokenizer.EncodePreToken(
+  const AChunk: UTF8String): TInt32Array;
 var
+  Symbols: TUTF8StringArray;
   I: Integer;
   TokenId: Int32;
 begin
-  for I := 0 to High(ASymbols) do
+  if FChunkCache.TryGetValue(AChunk, Result) then
+    Exit;
+
+  Symbols := BytesToBPEUnicode(AChunk);
+  ApplyMerges(Symbols);
+  SetLength(Result, Length(Symbols));
+  for I := 0 to High(Symbols) do
   begin
-    if not FTokenToId.TryGetValue(ASymbols[I], TokenId) then
+    if not FTokenToId.TryGetValue(Symbols[I], TokenId) then
       TokenId := FUnknownTokenId;
-    EmitTokenId(TokenId, AOutput, ACount);
+    Result[I] := TokenId;
   end;
+
+  if FChunkCache.Count < CHUNK_CACHE_MAX_ENTRIES then
+    FChunkCache.AddOrSetValue(AChunk, Result);
 end;
 
 procedure TTaktBPETokenizer.EncodePlainSegment(const ASegment: UTF8String;
   var AOutput: TInt32Array; var ACount: Integer);
 var
   PreTokens: TUTF8StringArray;
-  Symbols: TUTF8StringArray;
+  ChunkIds: TInt32Array;
   I: Integer;
+  J: Integer;
 begin
   if ASegment = '' then
     Exit;
   PreTokens := TaktSplitGPT2PreTokens(ASegment);
   for I := 0 to High(PreTokens) do
   begin
-    Symbols := BytesToBPEUnicode(PreTokens[I]);
-    ApplyMerges(Symbols);
-    EmitSymbols(Symbols, AOutput, ACount);
+    ChunkIds := EncodePreToken(PreTokens[I]);
+    for J := 0 to High(ChunkIds) do
+      EmitTokenId(ChunkIds[J], AOutput, ACount);
   end;
 end;
 
 function TTaktBPETokenizer.TryMatchAddedToken(const AText: UTF8String;
-  const APosition: Integer; out AMatchLen: Integer;
+  const APosition: Integer; out AMatchLength: Integer;
   out ATokenId: Int32): Boolean;
 var
   I: Integer;
-  CandidateLen: Integer;
+  CandidateLength: Integer;
   Remaining: Integer;
 begin
-  AMatchLen := 0;
+  AMatchLength := 0;
   ATokenId := -1;
   Remaining := Length(AText) - APosition + 1;
   for I := 0 to High(FAddedTokens) do
   begin
-    CandidateLen := Length(FAddedTokens[I].Text);
-    if (CandidateLen <= Remaining) and
+    CandidateLength := Length(FAddedTokens[I].Text);
+    if (CandidateLength <= Remaining) and
       (AText[APosition] = FAddedTokens[I].Text[1]) and
       (CompareByte(AText[APosition], FAddedTokens[I].Text[1],
-        CandidateLen) = 0) then
+        CandidateLength) = 0) then
     begin
-      AMatchLen := CandidateLen;
+      AMatchLength := CandidateLength;
       ATokenId := FAddedTokens[I].TokenId;
       Exit(True);
     end;
@@ -327,9 +357,9 @@ var
   Count: Integer;
   Cursor: Integer;
   PlainStart: Integer;
-  MatchLen: Integer;
+  MatchLength: Integer;
   AddedId: Int32;
-  TotalLen: Integer;
+  TotalLength: Integer;
 begin
   SetLength(Result, 0);
   if AText = '' then
@@ -344,26 +374,26 @@ begin
     Exit;
   end;
 
-  TotalLen := Length(AText);
+  TotalLength := Length(AText);
   Cursor := 1;
   PlainStart := 1;
-  while Cursor <= TotalLen do
+  while Cursor <= TotalLength do
   begin
-    if TryMatchAddedToken(AText, Cursor, MatchLen, AddedId) then
+    if TryMatchAddedToken(AText, Cursor, MatchLength, AddedId) then
     begin
       if Cursor > PlainStart then
         EncodePlainSegment(Copy(AText, PlainStart, Cursor - PlainStart),
           Result, Count);
       EmitTokenId(AddedId, Result, Count);
-      Inc(Cursor, MatchLen);
+      Inc(Cursor, MatchLength);
       PlainStart := Cursor;
     end
     else
       Inc(Cursor);
   end;
 
-  if PlainStart <= TotalLen then
-    EncodePlainSegment(Copy(AText, PlainStart, TotalLen - PlainStart + 1),
+  if PlainStart <= TotalLength then
+    EncodePlainSegment(Copy(AText, PlainStart, TotalLength - PlainStart + 1),
       Result, Count);
   SetLength(Result, Count);
 end;

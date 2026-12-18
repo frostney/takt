@@ -5,8 +5,10 @@
 - **`Takt.Engine`** — public value types (`TTaktQuestionKind`, `TTaktOption`, `TTaktQuestion`, `TTaktAnswer`, `TTaktBatchResult`, `TTaktBatchItem`, `TTaktUsage`, `TTaktModelInfo`), interfaces (`ITaktModel`, `IDecisionEngine`), and pure validation/serialization helpers. Zero third-party or GPU dependencies.
 - **`Takt.ModelPaths`** — deterministic local lookup for model files (`TAKT_MODEL_PATH`, macOS `.app/Contents/Resources`, `~/.cache/takt/`) with zero network access.
 - **`Takt.Reference`** — minimal pure-FPC CPU reference backend and deterministic test engine so every unit test and CI job runs without Metal hardware.
-- **`Takt.GGUF`** — clean-room GGUF v2/v3 reader (KV metadata, tensor directory, `F32`/`F16`/`Q8_0` loading and block dequantization).
-- **`Takt.Tokenizer`** — pure-FPC `ModernBERT` BPE tokenizer loaded from GGUF metadata plus the exact `Laya` prompt/marker builder.
+- **`Takt.Quant`** — IEEE-754 `F16`/`BF16` scalar conversions, GGML tensor byte-sizing, and `Q8_0` block dequantization.
+- **`Takt.GGUF`** — clean-room GGUF v2/v3 reader (KV metadata, tensor directory, `F32`/`F16`/`BF16`/`Q8_0` loading).
+- **`Takt.Tokenizer.Pre` & `Takt.Tokenizer`** — pure-FPC GPT-2 pre-tokenizer and byte-level BPE tokenizer loaded directly from GGUF metadata (including longest-first user-defined added token matching and per-chunk caching).
+- **`Takt.Laya.Prompt`** — `Laya` sequence builder (`[CLS] <type> question: ... [SEP] ([MASK] <option>)* [SEP] <state> [SEP]`), `[MASK]` sanitization, and option-budget truncation.
 - **`Takt.Metal` & `Takt.Metal.Shaders`** — Objective-C runtime (`objc_msgSend`) bindings for `Metal` and `MetalPerformanceShaders` (`MPSMatrixMultiplication`) plus embedded MSL compute kernels (LayerNorm, GeGLU, RoPE, tiled FlashAttention with sliding window, `Q8_0 -> FP16` per-layer scratch dequantization, softmax/scorer).
 - **`Takt.Laya`** — specialised `Laya` (`ModernBERT` encoder + 2-layer `DecisionHead` + `scorer` + `act_head` + temperature calibration) model loader and engine implementation.
 - **`source/apps/takt.pas`** — CLI (`info`, `decide`, `bench`, `verify`, `fetch`).

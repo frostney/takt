@@ -10,9 +10,17 @@ uses
   Takt.Tokenizer;
 
 const
+  // Matches upstream Laya training & llama.cpp server-decision.cpp budgets:
+  // each option takes up to 48 text tokens (+ 1 marker); if all options plus
+  // 16 reserved head tokens exceed MaxHeadTokens (default 192), each option
+  // shrinks evenly down to a floor of 4 tokens, and the question head always
+  // keeps at least 8 tokens.
   LAYA_DEFAULT_MAX_OPTION_TOKENS = 48;
   LAYA_DEFAULT_MAX_HEAD_TOKENS = 192;
-  LAYA_DEFAULT_MAX_SEQ_LENGTH = 8192;
+  LAYA_DEFAULT_MAX_SEQUENCE_LENGTH = 8192;
+  LAYA_MIN_QUESTION_HEAD_RESERVE = 16;
+  LAYA_MIN_QUESTION_TOKENS = 8;
+  LAYA_MIN_OPTION_TOKENS = 4;
 
 type
   TLayaEncodedQuestion = record
@@ -23,15 +31,19 @@ type
 
 function TaktBuildLayaSequence(const ATokenizer: TTaktBPETokenizer;
   const AState: UTF8String; const AQuestion: TTaktQuestion;
-  const AMaxHeadTokens, AMaxSequenceLength: Integer;
-  out AEncoded: TLayaEncodedQuestion;
-  out AErrorMessage: UTF8String): Boolean;
+  out AEncoded: TLayaEncodedQuestion; out AErrorMessage: UTF8String;
+  const AMaxHeadTokens: Integer = LAYA_DEFAULT_MAX_HEAD_TOKENS;
+  const AMaxSequenceLength: Integer = LAYA_DEFAULT_MAX_SEQUENCE_LENGTH): Boolean;
 
 implementation
 
 uses
   Math,
   SysUtils;
+
+const
+  NOUL_DEFAULT_TRUE = 'yes, the statement holds';
+  NOUL_DEFAULT_FALSE = 'no, the statement does not hold';
 
 function SanitizeMaskMarker(const AText, AMaskTokenText: UTF8String): UTF8String;
 begin
@@ -45,6 +57,7 @@ function FormatOptionText(const AQuestion: TTaktQuestion;
   const AOptionIndex: Integer): UTF8String;
 var
   Option: TTaktOption;
+  Description: UTF8String;
 begin
   Option := AQuestion.Options[AOptionIndex];
   case AQuestion.Kind of
@@ -54,10 +67,19 @@ begin
       else
         Result := Option.Key + ': ' + Option.Description;
     tqkScore:
-      Result := UTF8String('level ' + IntToStr(AOptionIndex) + ': ') +
-        Option.Description;
+      Result := 'level ' + Option.Key + ': ' + Option.Description;
     tqkNoul:
-      Result := Option.Key + ': ' + Option.Description;
+      begin
+        Description := Option.Description;
+        if Trim(string(Description)) = '' then
+        begin
+          if LowerCase(Trim(string(Option.Key))) = 'true' then
+            Description := NOUL_DEFAULT_TRUE
+          else
+            Description := NOUL_DEFAULT_FALSE;
+        end;
+        Result := Option.Key + ': ' + Description;
+      end;
   end;
 end;
 
@@ -89,9 +111,9 @@ end;
 
 function TaktBuildLayaSequence(const ATokenizer: TTaktBPETokenizer;
   const AState: UTF8String; const AQuestion: TTaktQuestion;
-  const AMaxHeadTokens, AMaxSequenceLength: Integer;
-  out AEncoded: TLayaEncodedQuestion;
-  out AErrorMessage: UTF8String): Boolean;
+  out AEncoded: TLayaEncodedQuestion; out AErrorMessage: UTF8String;
+  const AMaxHeadTokens: Integer;
+  const AMaxSequenceLength: Integer): Boolean;
 var
   Question: TTaktQuestion;
   MaskText: UTF8String;
@@ -130,20 +152,18 @@ begin
   begin
     OptionTokens := ATokenizer.Encode(' ' +
       SanitizeMaskMarker(FormatOptionText(Question, I), MaskText));
-    if Length(OptionTokens) > LAYA_DEFAULT_MAX_OPTION_TOKENS then
-      SetLength(OptionTokens, LAYA_DEFAULT_MAX_OPTION_TOKENS);
-    SetLength(OptionTokenLists[I], 1 + Length(OptionTokens));
-    OptionTokenLists[I][0] := ATokenizer.MaskTokenId;
-    if Length(OptionTokens) > 0 then
-      Move(OptionTokens[0], OptionTokenLists[I][1],
-        Length(OptionTokens) * SizeOf(Int32));
+    SetLength(OptionTokenLists[I], 0);
+    AppendSingleToken(OptionTokenLists[I], ATokenizer.MaskTokenId);
+    AppendTokens(OptionTokenLists[I], OptionTokens,
+      LAYA_DEFAULT_MAX_OPTION_TOKENS);
     Inc(TotalOptionTokens, Length(OptionTokenLists[I]));
   end;
 
-  if TotalOptionTokens + 16 > AMaxHeadTokens then
+  if TotalOptionTokens + LAYA_MIN_QUESTION_HEAD_RESERVE > AMaxHeadTokens then
   begin
-    MaxPerOption := Max(4, (AMaxHeadTokens - Min(AMaxHeadTokens, 16)) div
-      OptionCount);
+    MaxPerOption := Max(LAYA_MIN_OPTION_TOKENS,
+      (AMaxHeadTokens - Min(AMaxHeadTokens, LAYA_MIN_QUESTION_HEAD_RESERVE))
+      div OptionCount);
     TotalOptionTokens := 0;
     for I := 0 to OptionCount - 1 do
     begin
@@ -153,10 +173,11 @@ begin
     end;
   end;
 
-  HeadBudget := Max(8, AMaxHeadTokens - Min(AMaxHeadTokens, TotalOptionTokens));
+  HeadBudget := Max(LAYA_MIN_QUESTION_TOKENS,
+    AMaxHeadTokens - Min(AMaxHeadTokens, TotalOptionTokens));
 
   SetLength(AEncoded.Tokens, 0);
-  AppendSingleToken(AEncoded.Tokens, ATokenizer.BosTokenId);
+  AppendSingleToken(AEncoded.Tokens, ATokenizer.BOSTokenId);
   AppendTokens(AEncoded.Tokens, HeadTokens, HeadBudget);
   AppendSingleToken(AEncoded.Tokens, ATokenizer.SepTokenId);
 

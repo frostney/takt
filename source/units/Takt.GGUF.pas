@@ -9,8 +9,7 @@ uses
   Generics.Collections,
   SysUtils,
 
-  Takt.CPU.Math,
-  Takt.Quant;
+  Takt.CPU.Math;
 
 type
   TGGUFValueType = (
@@ -27,18 +26,6 @@ type
     gvtUInt64 = 10,
     gvtInt64 = 11,
     gvtFloat64 = 12
-  );
-
-  TGGMLTensorType = (
-    ggmlF32 = 0,
-    ggmlF16 = 1,
-    ggmlQ4_0 = 2,
-    ggmlQ4_1 = 3,
-    ggmlQ5_0 = 6,
-    ggmlQ5_1 = 7,
-    ggmlQ8_0 = 8,
-    ggmlQ8_1 = 9,
-    ggmlBF16 = 30
   );
 
   TInt32Array = array of Int32;
@@ -72,6 +59,7 @@ type
   private
     FStream: TStream;
     FOwnsStream: Boolean;
+    FStreamSize: Int64;
     FVersion: UInt32;
     FAlignment: UInt64;
     FDataSectionOffset: UInt64;
@@ -79,18 +67,25 @@ type
     FMetadataIndex: TDictionary<UTF8String, Integer>;
     FTensors: array of TGGUFTensorInfo;
     FTensorIndex: TDictionary<UTF8String, Integer>;
+    function RemainingBytes: Int64;
+    procedure EnsureAvailable(const AByteCount: UInt64;
+      const AContext: string);
     function ReadBytesExact(const ABuffer: Pointer;
       const ACount: SizeInt): Boolean;
+    procedure ReadExactOrRaise(const ABuffer: Pointer; const ACount: SizeInt;
+      const ALabel: string);
     function ReadUInt32Value: UInt32;
     function ReadUInt64Value: UInt64;
     function ReadStringValue: UTF8String;
+    function ParseValueType(const ARawType: UInt32): TGGUFValueType;
     procedure ReadScalarIntoEntry(const AValueType: TGGUFValueType;
       var AEntry: TGGUFMetadataEntry);
-    procedure SkipValue(const AValueType: TGGUFValueType);
+    procedure SkipScalarValue(const AValueType: TGGUFValueType);
     procedure ReadArrayIntoEntry(var AEntry: TGGUFMetadataEntry);
     procedure ParseHeader;
     procedure ParseMetadata(const ACount: UInt64);
     procedure ParseTensors(const ACount: UInt64);
+    procedure ResolveAlignmentAndOffsets;
   public
     constructor CreateFromStream(const AStream: TStream;
       const AOwnsStream: Boolean = False);
@@ -128,9 +123,27 @@ type
 
 implementation
 
+uses
+  Takt.Quant;
+
 const
   GGUF_MAGIC_LE = $46554747; // 'GGUF' in little-endian
   GGUF_DEFAULT_ALIGNMENT = 32;
+  GGUF_MIN_METADATA_ENTRY_BYTES = 12;
+  GGUF_MIN_TENSOR_ENTRY_BYTES = 24;
+  SCALAR_MIN_BYTES: array[TGGUFValueType] of UInt64 = (
+    1, 1, 2, 2, 4, 4, 4, 1, 8, 1, 8, 8, 8
+  );
+
+function SafeMultiplyDimensions(const ACurrent: Int64;
+  const ADimension: UInt64): Int64;
+begin
+  if ADimension > UInt64(High(Int64)) then
+    raise Exception.Create('GGUF tensor dimension exceeds Int64 range');
+  if (ACurrent > 0) and (Int64(ADimension) > High(Int64) div ACurrent) then
+    raise Exception.Create('GGUF tensor element count overflow');
+  Result := ACurrent * Int64(ADimension);
+end;
 
 constructor TTaktGGUFFile.CreateFromStream(const AStream: TStream;
   const AOwnsStream: Boolean);
@@ -138,6 +151,7 @@ begin
   inherited Create;
   FStream := AStream;
   FOwnsStream := AOwnsStream;
+  FStreamSize := FStream.Size;
   FAlignment := GGUF_DEFAULT_ALIGNMENT;
   FMetadataIndex := TDictionary<UTF8String, Integer>.Create;
   FTensorIndex := TDictionary<UTF8String, Integer>.Create;
@@ -145,25 +159,33 @@ begin
 end;
 
 constructor TTaktGGUFFile.CreateFromFile(const AFilePath: string);
-var
-  FileStream: TFileStream;
 begin
-  FileStream := TFileStream.Create(AFilePath, fmOpenRead or fmShareDenyNone);
-  try
-    CreateFromStream(FileStream, True);
-  except
-    FileStream.Free;
-    raise;
-  end;
+  CreateFromStream(TFileStream.Create(AFilePath, fmOpenRead or fmShareDenyNone),
+    True);
 end;
 
 destructor TTaktGGUFFile.Destroy;
 begin
   FTensorIndex.Free;
   FMetadataIndex.Free;
-  if FOwnsStream then
+  if FOwnsStream and (FStream <> nil) then
     FStream.Free;
   inherited Destroy;
+end;
+
+function TTaktGGUFFile.RemainingBytes: Int64;
+begin
+  Result := FStreamSize - FStream.Position;
+  if Result < 0 then
+    Result := 0;
+end;
+
+procedure TTaktGGUFFile.EnsureAvailable(const AByteCount: UInt64;
+  const AContext: string);
+begin
+  if AByteCount > UInt64(RemainingBytes) then
+    raise Exception.CreateFmt(
+      'GGUF truncated or malformed while reading %s', [AContext]);
 end;
 
 function TTaktGGUFFile.ReadBytesExact(const ABuffer: Pointer;
@@ -174,18 +196,23 @@ begin
   Result := FStream.Read(ABuffer^, ACount) = ACount;
 end;
 
+procedure TTaktGGUFFile.ReadExactOrRaise(const ABuffer: Pointer;
+  const ACount: SizeInt; const ALabel: string);
+begin
+  if not ReadBytesExact(ABuffer, ACount) then
+    raise Exception.CreateFmt('Unexpected EOF reading GGUF %s', [ALabel]);
+end;
+
 function TTaktGGUFFile.ReadUInt32Value: UInt32;
 begin
   Result := 0;
-  if not ReadBytesExact(@Result, SizeOf(Result)) then
-    raise Exception.Create('Unexpected EOF reading GGUF UInt32');
+  ReadExactOrRaise(@Result, SizeOf(Result), 'UInt32');
 end;
 
 function TTaktGGUFFile.ReadUInt64Value: UInt64;
 begin
   Result := 0;
-  if not ReadBytesExact(@Result, SizeOf(Result)) then
-    raise Exception.Create('Unexpected EOF reading GGUF UInt64');
+  ReadExactOrRaise(@Result, SizeOf(Result), 'UInt64');
 end;
 
 function TTaktGGUFFile.ReadStringValue: UTF8String;
@@ -195,96 +222,96 @@ begin
   ByteLength := ReadUInt64Value;
   if ByteLength = 0 then
     Exit('');
-  SetLength(Result, ByteLength);
-  if not ReadBytesExact(@Result[1], ByteLength) then
-    raise Exception.Create('Unexpected EOF reading GGUF string');
+  EnsureAvailable(ByteLength, 'string payload');
+  SetLength(Result, SizeInt(ByteLength));
+  ReadExactOrRaise(@Result[1], SizeInt(ByteLength), 'string');
+end;
+
+function TTaktGGUFFile.ParseValueType(const ARawType: UInt32): TGGUFValueType;
+begin
+  if ARawType > UInt32(Ord(High(TGGUFValueType))) then
+    raise Exception.CreateFmt('Unsupported GGUF metadata type %d', [ARawType]);
+  Result := TGGUFValueType(ARawType);
 end;
 
 procedure TTaktGGUFFile.ReadScalarIntoEntry(const AValueType: TGGUFValueType;
   var AEntry: TGGUFMetadataEntry);
 var
-  ValU8: Byte;
-  ValI8: ShortInt;
-  ValU16: UInt16;
-  ValI16: SmallInt;
-  ValU32: UInt32;
-  ValI32: Int32;
-  ValF32: Single;
-  ValU64: UInt64;
-  ValI64: Int64;
-  ValF64: Double;
+  UnsignedByte: Byte;
+  SignedByte: ShortInt;
+  UnsignedWord: UInt16;
+  SignedWord: SmallInt;
+  UnsignedDoubleWord: UInt32;
+  SignedDoubleWord: Int32;
+  SingleFloat: Single;
+  UnsignedQuadWord: UInt64;
+  SignedQuadWord: Int64;
+  DoubleFloat: Double;
 begin
   case AValueType of
     gvtUInt8:
       begin
-        if not ReadBytesExact(@ValU8, 1) then
-          raise Exception.Create('Unexpected EOF reading GGUF UInt8');
-        AEntry.UIntValue := ValU8;
-        AEntry.IntValue := ValU8;
+        ReadExactOrRaise(@UnsignedByte, 1, 'UInt8');
+        AEntry.UIntValue := UnsignedByte;
+        AEntry.IntValue := UnsignedByte;
       end;
     gvtInt8:
       begin
-        if not ReadBytesExact(@ValI8, 1) then
-          raise Exception.Create('Unexpected EOF reading GGUF Int8');
-        AEntry.IntValue := ValI8;
+        ReadExactOrRaise(@SignedByte, 1, 'Int8');
+        AEntry.IntValue := SignedByte;
       end;
     gvtUInt16:
       begin
-        if not ReadBytesExact(@ValU16, 2) then
-          raise Exception.Create('Unexpected EOF reading GGUF UInt16');
-        AEntry.UIntValue := ValU16;
-        AEntry.IntValue := ValU16;
+        ReadExactOrRaise(@UnsignedWord, 2, 'UInt16');
+        AEntry.UIntValue := UnsignedWord;
+        AEntry.IntValue := UnsignedWord;
       end;
     gvtInt16:
       begin
-        if not ReadBytesExact(@ValI16, 2) then
-          raise Exception.Create('Unexpected EOF reading GGUF Int16');
-        AEntry.IntValue := ValI16;
+        ReadExactOrRaise(@SignedWord, 2, 'Int16');
+        AEntry.IntValue := SignedWord;
       end;
     gvtUInt32:
       begin
-        ValU32 := ReadUInt32Value;
-        AEntry.UIntValue := ValU32;
-        AEntry.IntValue := ValU32;
+        UnsignedDoubleWord := ReadUInt32Value;
+        AEntry.UIntValue := UnsignedDoubleWord;
+        AEntry.IntValue := UnsignedDoubleWord;
       end;
     gvtInt32:
       begin
-        ValI32 := Int32(ReadUInt32Value);
-        AEntry.IntValue := ValI32;
+        SignedDoubleWord := Int32(ReadUInt32Value);
+        AEntry.IntValue := SignedDoubleWord;
       end;
     gvtFloat32:
       begin
-        ValF32 := 0.0;
-        if not ReadBytesExact(@ValF32, 4) then
-          raise Exception.Create('Unexpected EOF reading GGUF Float32');
-        AEntry.FloatValue := ValF32;
+        SingleFloat := 0.0;
+        ReadExactOrRaise(@SingleFloat, 4, 'Float32');
+        AEntry.FloatValue := SingleFloat;
       end;
     gvtBool:
       begin
-        if not ReadBytesExact(@ValU8, 1) then
-          raise Exception.Create('Unexpected EOF reading GGUF Bool');
-        AEntry.BoolValue := ValU8 <> 0;
+        ReadExactOrRaise(@UnsignedByte, 1, 'Bool');
+        AEntry.BoolValue := UnsignedByte <> 0;
         AEntry.IntValue := Ord(AEntry.BoolValue);
       end;
     gvtString:
       AEntry.StringValue := ReadStringValue;
     gvtUInt64:
       begin
-        ValU64 := ReadUInt64Value;
-        AEntry.UIntValue := ValU64;
-        AEntry.IntValue := Int64(ValU64);
+        UnsignedQuadWord := ReadUInt64Value;
+        AEntry.UIntValue := UnsignedQuadWord;
+        AEntry.IntValue := Int64(UnsignedQuadWord);
       end;
     gvtInt64:
       begin
-        ValI64 := Int64(ReadUInt64Value);
-        AEntry.IntValue := ValI64;
+        SignedQuadWord := Int64(ReadUInt64Value);
+        AEntry.IntValue := SignedQuadWord;
       end;
     gvtFloat64:
       begin
-        ValF64 := 0.0;
-        if not ReadBytesExact(@ValF64, 8) then
-          raise Exception.Create('Unexpected EOF reading GGUF Float64');
-        AEntry.FloatValue := ValF64;
+        DoubleFloat := 0.0;
+        ReadExactOrRaise(@DoubleFloat, 8, 'Float64');
+        AEntry.FloatValue := DoubleFloat;
       end;
   else
     raise Exception.CreateFmt('Unsupported GGUF scalar type %d',
@@ -292,112 +319,98 @@ begin
   end;
 end;
 
-procedure TTaktGGUFFile.SkipValue(const AValueType: TGGUFValueType);
+procedure TTaktGGUFFile.SkipScalarValue(const AValueType: TGGUFValueType);
 var
-  Dummy: TGGUFMetadataEntry;
-  ElementTypeRaw: UInt32;
-  ElementCount: UInt64;
-  I: UInt64;
+  UnusedEntry: TGGUFMetadataEntry;
 begin
   if AValueType = gvtArray then
-  begin
-    ElementTypeRaw := ReadUInt32Value;
-    ElementCount := ReadUInt64Value;
-    for I := 1 to ElementCount do
-      SkipValue(TGGUFValueType(ElementTypeRaw));
-    Exit;
-  end;
-  Dummy := Default(TGGUFMetadataEntry);
-  ReadScalarIntoEntry(AValueType, Dummy);
+    raise Exception.Create('Nested GGUF metadata arrays are not supported');
+  UnusedEntry := Default(TGGUFMetadataEntry);
+  ReadScalarIntoEntry(AValueType, UnusedEntry);
 end;
 
 procedure TTaktGGUFFile.ReadArrayIntoEntry(var AEntry: TGGUFMetadataEntry);
 var
-  ElementTypeRaw: UInt32;
   ElementCount: UInt64;
-  I: UInt64;
+  MinElementBytes: UInt64;
+  I: Int64;
 begin
-  ElementTypeRaw := ReadUInt32Value;
+  AEntry.ElementType := ParseValueType(ReadUInt32Value);
+  if AEntry.ElementType = gvtArray then
+    raise Exception.Create('Nested GGUF metadata arrays are not supported');
+
   ElementCount := ReadUInt64Value;
-  AEntry.ElementType := TGGUFValueType(ElementTypeRaw);
+  if ElementCount = 0 then
+    Exit;
+
+  MinElementBytes := SCALAR_MIN_BYTES[AEntry.ElementType];
+  if ElementCount > UInt64(RemainingBytes) div MinElementBytes then
+    raise Exception.Create('GGUF array count exceeds remaining file size');
 
   if AEntry.ElementType = gvtString then
   begin
-    SetLength(AEntry.StringArray, ElementCount);
-    for I := 0 to ElementCount - 1 do
+    SetLength(AEntry.StringArray, SizeInt(ElementCount));
+    for I := 0 to Int64(ElementCount) - 1 do
       AEntry.StringArray[I] := ReadStringValue;
     Exit;
   end;
 
   if (AEntry.ElementType = gvtInt32) or (AEntry.ElementType = gvtUInt32) then
   begin
-    SetLength(AEntry.IntArray, ElementCount);
-    for I := 0 to ElementCount - 1 do
+    SetLength(AEntry.IntArray, SizeInt(ElementCount));
+    for I := 0 to Int64(ElementCount) - 1 do
       AEntry.IntArray[I] := Int32(ReadUInt32Value);
     Exit;
   end;
 
-  for I := 1 to ElementCount do
-    SkipValue(AEntry.ElementType);
+  for I := 0 to Int64(ElementCount) - 1 do
+    SkipScalarValue(AEntry.ElementType);
 end;
 
 procedure TTaktGGUFFile.ParseMetadata(const ACount: UInt64);
 var
-  I: UInt64;
+  I: Int64;
   Entry: TGGUFMetadataEntry;
-  RawType: UInt32;
 begin
-  SetLength(FMetadata, ACount);
-  for I := 0 to ACount - 1 do
+  SetLength(FMetadata, 0);
+  if ACount = 0 then
+    Exit;
+  if ACount > UInt64(RemainingBytes) div GGUF_MIN_METADATA_ENTRY_BYTES then
+    raise Exception.Create('GGUF metadata count exceeds remaining file size');
+
+  SetLength(FMetadata, SizeInt(ACount));
+  for I := 0 to Int64(ACount) - 1 do
   begin
     Entry := Default(TGGUFMetadataEntry);
     Entry.Key := ReadStringValue;
-    RawType := ReadUInt32Value;
-    Entry.ValueType := TGGUFValueType(RawType);
+    if FMetadataIndex.ContainsKey(Entry.Key) then
+      raise Exception.CreateFmt('Duplicate GGUF metadata key "%s"',
+        [string(Entry.Key)]);
+    Entry.ValueType := ParseValueType(ReadUInt32Value);
     if Entry.ValueType = gvtArray then
       ReadArrayIntoEntry(Entry)
     else
       ReadScalarIntoEntry(Entry.ValueType, Entry);
     FMetadata[I] := Entry;
-    FMetadataIndex.AddOrSetValue(Entry.Key, Integer(I));
+    FMetadataIndex.Add(Entry.Key, Integer(I));
   end;
 end;
 
-procedure TTaktGGUFFile.ParseTensors(const ACount: UInt64);
+procedure TTaktGGUFFile.ResolveAlignmentAndOffsets;
 var
-  I: UInt64;
-  DimIndex: UInt32;
-  Info: TGGUFTensorInfo;
-  Elements: Int64;
   AlignmentValue: UInt32;
   Remainder: UInt64;
+  I: Integer;
 begin
-  SetLength(FTensors, ACount);
-  for I := 0 to ACount - 1 do
+  if TryGetUInt32('general.alignment', AlignmentValue) then
   begin
-    Info := Default(TGGUFTensorInfo);
-    Info.Name := ReadStringValue;
-    Info.DimensionCount := ReadUInt32Value;
-    if Info.DimensionCount > 4 then
-      raise Exception.CreateFmt('GGUF tensor "%s" exceeds 4 dimensions',
-        [string(Info.Name)]);
-    Elements := 1;
-    for DimIndex := 0 to Info.DimensionCount - 1 do
-    begin
-      Info.Dimensions[DimIndex] := ReadUInt64Value;
-      Elements := Elements * Int64(Info.Dimensions[DimIndex]);
-    end;
-    Info.TensorType := ReadUInt32Value;
-    Info.RelativeOffset := ReadUInt64Value;
-    Info.ElementCount := Elements;
-    Info.ByteSize := TaktGGMLTensorByteSize(Info.TensorType, Elements);
-    FTensors[I] := Info;
-    FTensorIndex.AddOrSetValue(Info.Name, Integer(I));
-  end;
-
-  if TryGetUInt32('general.alignment', AlignmentValue) and
-    (AlignmentValue > 0) then
-    FAlignment := AlignmentValue
+    if (AlignmentValue = 0) or
+      ((AlignmentValue and (AlignmentValue - 1)) <> 0) then
+      raise Exception.CreateFmt(
+        'GGUF general.alignment (%d) must be a positive power of two',
+        [AlignmentValue]);
+    FAlignment := AlignmentValue;
+  end
   else
     FAlignment := GGUF_DEFAULT_ALIGNMENT;
 
@@ -406,9 +419,57 @@ begin
   if Remainder <> 0 then
     FDataSectionOffset := FDataSectionOffset + (FAlignment - Remainder);
 
-  for I := 0 to ACount - 1 do
+  for I := 0 to High(FTensors) do
+  begin
+    if FTensors[I].RelativeOffset > High(UInt64) - FDataSectionOffset then
+      raise Exception.CreateFmt('GGUF tensor "%s" offset overflow',
+        [string(FTensors[I].Name)]);
     FTensors[I].AbsoluteOffset := FDataSectionOffset +
       FTensors[I].RelativeOffset;
+  end;
+end;
+
+procedure TTaktGGUFFile.ParseTensors(const ACount: UInt64);
+var
+  I: Int64;
+  DimIndex: Integer;
+  Info: TGGUFTensorInfo;
+  Elements: Int64;
+begin
+  SetLength(FTensors, 0);
+  if ACount > 0 then
+  begin
+    if ACount > UInt64(RemainingBytes) div GGUF_MIN_TENSOR_ENTRY_BYTES then
+      raise Exception.Create('GGUF tensor count exceeds remaining file size');
+
+    SetLength(FTensors, SizeInt(ACount));
+    for I := 0 to Int64(ACount) - 1 do
+    begin
+      Info := Default(TGGUFTensorInfo);
+      Info.Name := ReadStringValue;
+      if FTensorIndex.ContainsKey(Info.Name) then
+        raise Exception.CreateFmt('Duplicate GGUF tensor name "%s"',
+          [string(Info.Name)]);
+      Info.DimensionCount := ReadUInt32Value;
+      if Info.DimensionCount > 4 then
+        raise Exception.CreateFmt('GGUF tensor "%s" exceeds 4 dimensions',
+          [string(Info.Name)]);
+      Elements := 1;
+      for DimIndex := 0 to Integer(Info.DimensionCount) - 1 do
+      begin
+        Info.Dimensions[DimIndex] := ReadUInt64Value;
+        Elements := SafeMultiplyDimensions(Elements, Info.Dimensions[DimIndex]);
+      end;
+      Info.TensorType := ReadUInt32Value;
+      Info.RelativeOffset := ReadUInt64Value;
+      Info.ElementCount := Elements;
+      Info.ByteSize := TaktGGMLTensorByteSize(Info.TensorType, Elements);
+      FTensors[I] := Info;
+      FTensorIndex.Add(Info.Name, Integer(I));
+    end;
+  end;
+
+  ResolveAlignmentAndOffsets;
 end;
 
 procedure TTaktGGUFFile.ParseHeader;
@@ -483,8 +544,11 @@ var
 begin
   AValue := 0;
   if FMetadataIndex.TryGetValue(AKey, Index) and
-    (FMetadata[Index].ValueType in [gvtUInt8, gvtUInt16, gvtUInt32, gvtInt32]) then
+    (FMetadata[Index].ValueType in [gvtUInt8, gvtUInt16, gvtUInt32,
+      gvtInt32]) then
   begin
+    if FMetadata[Index].IntValue < 0 then
+      Exit(False);
     AValue := UInt32(FMetadata[Index].IntValue);
     Exit(True);
   end;
@@ -574,13 +638,13 @@ function TTaktGGUFFile.FindMetadataKeysWithPrefix(
 var
   I: Integer;
   Count: Integer;
-  PrefixLen: Integer;
+  PrefixLength: Integer;
 begin
   SetLength(Result, 0);
   Count := 0;
-  PrefixLen := Length(APrefix);
+  PrefixLength := Length(APrefix);
   for I := 0 to High(FMetadata) do
-    if Copy(FMetadata[I].Key, 1, PrefixLen) = APrefix then
+    if Copy(FMetadata[I].Key, 1, PrefixLength) = APrefix then
     begin
       SetLength(Result, Count + 1);
       Result[Count] := FMetadata[I].Key;
@@ -595,6 +659,11 @@ var
 begin
   SetLength(ABytes, 0);
   if not TryFindTensor(AName, Info) then
+    Exit(False);
+  if Info.ByteSize = 0 then
+    Exit(True);
+  if (Info.AbsoluteOffset > UInt64(FStreamSize)) or
+    (UInt64(Info.ByteSize) > UInt64(FStreamSize) - Info.AbsoluteOffset) then
     Exit(False);
   SetLength(ABytes, Info.ByteSize);
   FStream.Position := Int64(Info.AbsoluteOffset);
@@ -614,24 +683,26 @@ begin
     Exit(False);
   if not ReadTensorRaw(AName, RawBytes) then
     Exit(False);
+  if Info.ElementCount = 0 then
+    Exit(True);
 
   SetLength(AValues, Info.ElementCount);
   case Info.TensorType of
-    Ord(ggmlF32):
+    GGML_TYPE_F32:
       Move(RawBytes[0], AValues[0], Info.ByteSize);
-    Ord(ggmlF16):
+    GGML_TYPE_F16:
       for I := 0 to Info.ElementCount - 1 do
       begin
         Move(RawBytes[I * 2], HalfBits, 2);
         AValues[I] := TaktHalfToSingle(HalfBits);
       end;
-    Ord(ggmlBF16):
+    GGML_TYPE_BF16:
       for I := 0 to Info.ElementCount - 1 do
       begin
         Move(RawBytes[I * 2], HalfBits, 2);
         AValues[I] := TaktBFloat16ToSingle(HalfBits);
       end;
-    Ord(ggmlQ8_0):
+    GGML_TYPE_Q8_0:
       TaktDequantizeQ8_0ToSingle(@RawBytes[0], @AValues[0], Info.ElementCount);
   else
     raise Exception.CreateFmt(
