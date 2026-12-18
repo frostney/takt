@@ -220,16 +220,24 @@ begin
     Exit(1);
   end;
 
-  if TaktVerifyFileSHA256(FilePath, ExpectedHash, ActualHash) then
-  begin
-    WriteLn(string(ActualHash), '  ', FilePath);
-    Exit(0);
-  end;
+  try
+    if TaktVerifyFileSHA256(FilePath, ExpectedHash, ActualHash) then
+    begin
+      WriteLn(string(ActualHash), '  ', FilePath);
+      Exit(0);
+    end;
 
-  WriteLn(StdErr, 'takt verify: SHA-256 mismatch');
-  WriteLn(StdErr, '  expected: ', string(ExpectedHash));
-  WriteLn(StdErr, '  actual:   ', string(ActualHash));
-  Exit(1);
+    WriteLn(StdErr, 'takt verify: SHA-256 mismatch');
+    WriteLn(StdErr, '  expected: ', string(ExpectedHash));
+    WriteLn(StdErr, '  actual:   ', string(ActualHash));
+    Exit(1);
+  except
+    on Error: Exception do
+    begin
+      WriteLn(StdErr, 'takt verify: ', Error.Message);
+      Exit(1);
+    end;
+  end;
 end;
 
 function RunDecide: Integer;
@@ -414,48 +422,58 @@ begin
     Exit(1);
   end;
 
-  ForceDirectories(ExtractFileDir(ExpandFileName(TargetPath)));
   PartPath := TargetPath + '.part';
-  if FileExists(PartPath) then
-    DeleteFile(PartPath);
-
-  WriteLn('fetching ', URL, ' -> ', TargetPath);
-  CommandSucceeded := RunCommand(CurlPath, [
-    '-fsSL',
-    '--proto', '=https',
-    '--proto-redir', '=https',
-    '-o', PartPath,
-    '--',
-    URL
-  ], OutputText, [poStderrToOutPut]);
-
-  if not CommandSucceeded then
-  begin
+  try
+    ForceDirectories(ExtractFileDir(ExpandFileName(TargetPath)));
     if FileExists(PartPath) then
       DeleteFile(PartPath);
-    if Trim(OutputText) = '' then
-      OutputText := 'non-zero exit status from curl';
-    WriteLn(StdErr, 'takt fetch: curl failed: ', Trim(OutputText));
-    Exit(1);
-  end;
 
-  if not TaktVerifyFileSHA256(PartPath, ExpectedHash, ActualHash) then
-  begin
-    DeleteFile(PartPath);
-    WriteLn(StdErr, 'takt fetch: SHA-256 verification failed');
-    WriteLn(StdErr, '  expected: ', string(ExpectedHash));
-    WriteLn(StdErr, '  actual:   ', string(ActualHash));
-    Exit(1);
-  end;
+    WriteLn('fetching ', URL, ' -> ', TargetPath);
+    CommandSucceeded := RunCommand(CurlPath, [
+      '-fsSL',
+      '--proto', '=https',
+      '--proto-redir', '=https',
+      '-o', PartPath,
+      '--',
+      URL
+    ], OutputText, [poStderrToOutPut]);
 
-  if not RenameFile(PartPath, TargetPath) then
-  begin
-    DeleteFile(PartPath);
-    WriteLn(StdErr, 'takt fetch: failed to move verified file into place');
-    Exit(1);
+    if not CommandSucceeded then
+    begin
+      if FileExists(PartPath) then
+        DeleteFile(PartPath);
+      if Trim(OutputText) = '' then
+        OutputText := 'non-zero exit status from curl';
+      WriteLn(StdErr, 'takt fetch: curl failed: ', Trim(OutputText));
+      Exit(1);
+    end;
+
+    if not TaktVerifyFileSHA256(PartPath, ExpectedHash, ActualHash) then
+    begin
+      DeleteFile(PartPath);
+      WriteLn(StdErr, 'takt fetch: SHA-256 verification failed');
+      WriteLn(StdErr, '  expected: ', string(ExpectedHash));
+      WriteLn(StdErr, '  actual:   ', string(ActualHash));
+      Exit(1);
+    end;
+
+    if not RenameFile(PartPath, TargetPath) then
+    begin
+      DeleteFile(PartPath);
+      WriteLn(StdErr, 'takt fetch: failed to move verified file into place');
+      Exit(1);
+    end;
+    WriteLn('saved ', TargetPath, ' (sha256 ', string(ActualHash), ')');
+    Result := 0;
+  except
+    on Error: Exception do
+    begin
+      if FileExists(PartPath) then
+        DeleteFile(PartPath);
+      WriteLn(StdErr, 'takt fetch: ', Error.Message);
+      Exit(1);
+    end;
   end;
-  WriteLn('saved ', TargetPath, ' (sha256 ', string(ActualHash), ')');
-  Result := 0;
 end;
 
 var
