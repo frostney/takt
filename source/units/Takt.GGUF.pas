@@ -28,6 +28,8 @@ type
     gvtFloat64 = 12
   );
 
+  TGGUFValueTypeSet = set of TGGUFValueType;
+
   TInt32Array = array of Int32;
   TUTF8StringArray = array of UTF8String;
 
@@ -86,6 +88,10 @@ type
     procedure ParseMetadata(const ACount: UInt64);
     procedure ParseTensors(const ACount: UInt64);
     procedure ResolveAlignmentAndOffsets;
+    function TryFindMetadataEntry(const AKey: UTF8String;
+      const AAllowedTypes: TGGUFValueTypeSet; out AIndex: Integer): Boolean;
+    function ReadTensorRawByInfo(const AInfo: TGGUFTensorInfo;
+      out ABytes: TBytes): Boolean;
   public
     constructor CreateFromStream(const AStream: TStream;
       const AOwnsStream: Boolean = False);
@@ -432,7 +438,7 @@ end;
 procedure TTaktGGUFFile.ParseTensors(const ACount: UInt64);
 var
   I: Int64;
-  DimIndex: Integer;
+  DimensionIndex: Integer;
   Info: TGGUFTensorInfo;
   Elements: Int64;
 begin
@@ -455,10 +461,11 @@ begin
         raise Exception.CreateFmt('GGUF tensor "%s" exceeds 4 dimensions',
           [string(Info.Name)]);
       Elements := 1;
-      for DimIndex := 0 to Integer(Info.DimensionCount) - 1 do
+      for DimensionIndex := 0 to Integer(Info.DimensionCount) - 1 do
       begin
-        Info.Dimensions[DimIndex] := ReadUInt64Value;
-        Elements := SafeMultiplyDimensions(Elements, Info.Dimensions[DimIndex]);
+        Info.Dimensions[DimensionIndex] := ReadUInt64Value;
+        Elements := SafeMultiplyDimensions(Elements,
+          Info.Dimensions[DimensionIndex]);
       end;
       Info.TensorType := ReadUInt32Value;
       Info.RelativeOffset := ReadUInt64Value;
@@ -522,19 +529,22 @@ begin
   Result := False;
 end;
 
+function TTaktGGUFFile.TryFindMetadataEntry(const AKey: UTF8String;
+  const AAllowedTypes: TGGUFValueTypeSet; out AIndex: Integer): Boolean;
+begin
+  Result := FMetadataIndex.TryGetValue(AKey, AIndex) and
+    (FMetadata[AIndex].ValueType in AAllowedTypes);
+end;
+
 function TTaktGGUFFile.TryGetString(const AKey: UTF8String;
   out AValue: UTF8String): Boolean;
 var
   Index: Integer;
 begin
   AValue := '';
-  if FMetadataIndex.TryGetValue(AKey, Index) and
-    (FMetadata[Index].ValueType = gvtString) then
-  begin
+  Result := TryFindMetadataEntry(AKey, [gvtString], Index);
+  if Result then
     AValue := FMetadata[Index].StringValue;
-    Exit(True);
-  end;
-  Result := False;
 end;
 
 function TTaktGGUFFile.TryGetUInt32(const AKey: UTF8String;
@@ -543,16 +553,11 @@ var
   Index: Integer;
 begin
   AValue := 0;
-  if FMetadataIndex.TryGetValue(AKey, Index) and
-    (FMetadata[Index].ValueType in [gvtUInt8, gvtUInt16, gvtUInt32,
-      gvtInt32]) then
-  begin
-    if FMetadata[Index].IntValue < 0 then
-      Exit(False);
+  Result := TryFindMetadataEntry(AKey,
+    [gvtUInt8, gvtUInt16, gvtUInt32, gvtInt32], Index) and
+    (FMetadata[Index].IntValue >= 0);
+  if Result then
     AValue := UInt32(FMetadata[Index].IntValue);
-    Exit(True);
-  end;
-  Result := False;
 end;
 
 function TTaktGGUFFile.TryGetInt32(const AKey: UTF8String;
@@ -561,14 +566,10 @@ var
   Index: Integer;
 begin
   AValue := 0;
-  if FMetadataIndex.TryGetValue(AKey, Index) and
-    (FMetadata[Index].ValueType in [gvtInt8, gvtUInt8, gvtInt16, gvtUInt16,
-      gvtInt32, gvtUInt32]) then
-  begin
+  Result := TryFindMetadataEntry(AKey,
+    [gvtInt8, gvtUInt8, gvtInt16, gvtUInt16, gvtInt32, gvtUInt32], Index);
+  if Result then
     AValue := Int32(FMetadata[Index].IntValue);
-    Exit(True);
-  end;
-  Result := False;
 end;
 
 function TTaktGGUFFile.TryGetFloat32(const AKey: UTF8String;
@@ -577,13 +578,9 @@ var
   Index: Integer;
 begin
   AValue := 0.0;
-  if FMetadataIndex.TryGetValue(AKey, Index) and
-    (FMetadata[Index].ValueType in [gvtFloat32, gvtFloat64]) then
-  begin
+  Result := TryFindMetadataEntry(AKey, [gvtFloat32, gvtFloat64], Index);
+  if Result then
     AValue := Single(FMetadata[Index].FloatValue);
-    Exit(True);
-  end;
-  Result := False;
 end;
 
 function TTaktGGUFFile.TryGetBool(const AKey: UTF8String;
@@ -592,13 +589,9 @@ var
   Index: Integer;
 begin
   AValue := False;
-  if FMetadataIndex.TryGetValue(AKey, Index) and
-    (FMetadata[Index].ValueType = gvtBool) then
-  begin
+  Result := TryFindMetadataEntry(AKey, [gvtBool], Index);
+  if Result then
     AValue := FMetadata[Index].BoolValue;
-    Exit(True);
-  end;
-  Result := False;
 end;
 
 function TTaktGGUFFile.TryGetStringArray(const AKey: UTF8String;
@@ -607,14 +600,10 @@ var
   Index: Integer;
 begin
   SetLength(AValues, 0);
-  if FMetadataIndex.TryGetValue(AKey, Index) and
-    (FMetadata[Index].ValueType = gvtArray) and
-    (FMetadata[Index].ElementType = gvtString) then
-  begin
+  Result := TryFindMetadataEntry(AKey, [gvtArray], Index) and
+    (FMetadata[Index].ElementType = gvtString);
+  if Result then
     AValues := FMetadata[Index].StringArray;
-    Exit(True);
-  end;
-  Result := False;
 end;
 
 function TTaktGGUFFile.TryGetInt32Array(const AKey: UTF8String;
@@ -623,14 +612,10 @@ var
   Index: Integer;
 begin
   SetLength(AValues, 0);
-  if FMetadataIndex.TryGetValue(AKey, Index) and
-    (FMetadata[Index].ValueType = gvtArray) and
-    (FMetadata[Index].ElementType in [gvtInt32, gvtUInt32]) then
-  begin
+  Result := TryFindMetadataEntry(AKey, [gvtArray], Index) and
+    (FMetadata[Index].ElementType in [gvtInt32, gvtUInt32]);
+  if Result then
     AValues := FMetadata[Index].IntArray;
-    Exit(True);
-  end;
-  Result := False;
 end;
 
 function TTaktGGUFFile.FindMetadataKeysWithPrefix(
@@ -652,6 +637,20 @@ begin
     end;
 end;
 
+function TTaktGGUFFile.ReadTensorRawByInfo(const AInfo: TGGUFTensorInfo;
+  out ABytes: TBytes): Boolean;
+begin
+  SetLength(ABytes, 0);
+  if AInfo.ByteSize = 0 then
+    Exit(True);
+  if (AInfo.AbsoluteOffset > UInt64(FStreamSize)) or
+    (UInt64(AInfo.ByteSize) > UInt64(FStreamSize) - AInfo.AbsoluteOffset) then
+    Exit(False);
+  SetLength(ABytes, AInfo.ByteSize);
+  FStream.Position := Int64(AInfo.AbsoluteOffset);
+  Result := ReadBytesExact(@ABytes[0], AInfo.ByteSize);
+end;
+
 function TTaktGGUFFile.ReadTensorRaw(const AName: UTF8String;
   out ABytes: TBytes): Boolean;
 var
@@ -660,14 +659,7 @@ begin
   SetLength(ABytes, 0);
   if not TryFindTensor(AName, Info) then
     Exit(False);
-  if Info.ByteSize = 0 then
-    Exit(True);
-  if (Info.AbsoluteOffset > UInt64(FStreamSize)) or
-    (UInt64(Info.ByteSize) > UInt64(FStreamSize) - Info.AbsoluteOffset) then
-    Exit(False);
-  SetLength(ABytes, Info.ByteSize);
-  FStream.Position := Int64(Info.AbsoluteOffset);
-  Result := ReadBytesExact(@ABytes[0], Info.ByteSize);
+  Result := ReadTensorRawByInfo(Info, ABytes);
 end;
 
 function TTaktGGUFFile.ReadTensorFloat32(const AName: UTF8String;
@@ -681,7 +673,7 @@ begin
   SetLength(AValues, 0);
   if not TryFindTensor(AName, Info) then
     Exit(False);
-  if not ReadTensorRaw(AName, RawBytes) then
+  if not ReadTensorRawByInfo(Info, RawBytes) then
     Exit(False);
   if Info.ElementCount = 0 then
     Exit(True);

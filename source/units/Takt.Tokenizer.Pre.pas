@@ -12,34 +12,8 @@ function TaktSplitGPT2PreTokens(const AText: UTF8String): TUTF8StringArray;
 
 implementation
 
-type
-  TCodePointRange = record
-    First: UInt32;
-    Last: UInt32;
-  end;
-
-const
-  // Major Unicode \p{L} letter ranges covering Latin, Greek, Cyrillic, Hebrew,
-  // Arabic, Devanagari, Hangul, Hiragana, Katakana, and CJK Unified Ideographs.
-  LETTER_RANGES: array[0..16] of TCodePointRange = (
-    (First: $0041; Last: $005A),
-    (First: $0061; Last: $007A),
-    (First: $00C0; Last: $00D6),
-    (First: $00D8; Last: $00F6),
-    (First: $00F8; Last: $02AF),
-    (First: $0370; Last: $03FF),
-    (First: $0400; Last: $052F),
-    (First: $05D0; Last: $05EA),
-    (First: $0620; Last: $064A),
-    (First: $0904; Last: $0939),
-    (First: $1E00; Last: $1EFF),
-    (First: $3041; Last: $3096),
-    (First: $30A1; Last: $30FA),
-    (First: $3400; Last: $4DBF),
-    (First: $4E00; Last: $9FFF),
-    (First: $AC00; Last: $D7A3),
-    (First: $F900; Last: $FAFF)
-  );
+uses
+  Takt.Tokenizer.Unicode;
 
 function TaktEncodeCodePointUTF8(const ACodePoint: UInt32): UTF8String;
 begin
@@ -122,40 +96,17 @@ end;
 
 function IsWhitespaceCodePoint(const ACodePoint: UInt32): Boolean; inline;
 begin
-  Result := (ACodePoint = $20) or (ACodePoint = $09) or (ACodePoint = $0A) or
-    (ACodePoint = $0D) or (ACodePoint = $0B) or (ACodePoint = $0C) or
-    (ACodePoint = $85) or (ACodePoint = $A0) or
-    ((ACodePoint >= $2000) and (ACodePoint <= $200A)) or
-    (ACodePoint = $2028) or (ACodePoint = $2029) or
-    (ACodePoint = $202F) or (ACodePoint = $205F) or (ACodePoint = $3000);
+  Result := TaktIsUnicodeWhitespace(ACodePoint);
 end;
 
-function IsLetterCodePoint(const ACodePoint: UInt32): Boolean;
-var
-  LowIndex: Integer;
-  HighIndex: Integer;
-  MidIndex: Integer;
+function IsLetterCodePoint(const ACodePoint: UInt32): Boolean; inline;
 begin
-  LowIndex := 0;
-  HighIndex := High(LETTER_RANGES);
-  while LowIndex <= HighIndex do
-  begin
-    MidIndex := (LowIndex + HighIndex) shr 1;
-    if ACodePoint < LETTER_RANGES[MidIndex].First then
-      HighIndex := MidIndex - 1
-    else if ACodePoint > LETTER_RANGES[MidIndex].Last then
-      LowIndex := MidIndex + 1
-    else
-      Exit(True);
-  end;
-  Result := False;
+  Result := TaktIsUnicodeLetter(ACodePoint);
 end;
 
 function IsDigitCodePoint(const ACodePoint: UInt32): Boolean; inline;
 begin
-  Result := ((ACodePoint >= Ord('0')) and (ACodePoint <= Ord('9'))) or
-    ((ACodePoint >= $0660) and (ACodePoint <= $0669)) or
-    ((ACodePoint >= $FF10) and (ACodePoint <= $FF19));
+  Result := TaktIsUnicodeNumber(ACodePoint);
 end;
 
 function MatchContraction(const AText: UTF8String;

@@ -6,6 +6,7 @@ interface
 
 uses
   Generics.Collections,
+  SyncObjs,
 
   Takt.GGUF;
 
@@ -23,10 +24,11 @@ type
     FTokenToId: TDictionary<UTF8String, Int32>;
     FMergeRank: TDictionary<UTF8String, Int32>;
     FChunkCache: TDictionary<UTF8String, TInt32Array>;
+    FCacheLock: TCriticalSection;
     FByteToUTF8: array[0..255] of UTF8String;
     FBOSTokenId: Int32;
     FEOSTokenId: Int32;
-    FSepTokenId: Int32;
+    FSeparatorTokenId: Int32;
     FPadTokenId: Int32;
     FMaskTokenId: Int32;
     FUnknownTokenId: Int32;
@@ -44,7 +46,7 @@ type
       out ATokenId: Int32): Boolean;
   public
     constructor Create(const AVocab, AMerges: TUTF8StringArray;
-      const ABOSId, AEOSId, ASepId, APadId, AMaskId, AUnknownId: Int32;
+      const ABOSId, AEOSId, ASeparatorId, APadId, AMaskId, AUnknownId: Int32;
       const ATokenTypes: TInt32Array = nil);
     constructor CreateFromGGUF(const AGGUF: TTaktGGUFFile);
     destructor Destroy; override;
@@ -56,7 +58,7 @@ type
 
     property BOSTokenId: Int32 read FBOSTokenId;
     property EOSTokenId: Int32 read FEOSTokenId;
-    property SepTokenId: Int32 read FSepTokenId;
+    property SeparatorTokenId: Int32 read FSeparatorTokenId;
     property PadTokenId: Int32 read FPadTokenId;
     property MaskTokenId: Int32 read FMaskTokenId;
     property UnknownTokenId: Int32 read FUnknownTokenId;
@@ -79,9 +81,9 @@ begin
   if not AGGUF.TryGetUInt32(AKey, AValue) then
     raise Exception.CreateFmt('GGUF missing required tokenizer key "%s"',
       [string(AKey)]);
-  if Integer(AValue) >= AVocabSize then
+  if AValue >= UInt32(AVocabSize) then
     raise Exception.CreateFmt(
-      'GGUF tokenizer key "%s" (%d) out of vocab range (%d)',
+      'GGUF tokenizer key "%s" (%u) out of vocab range (%d)',
       [string(AKey), AValue, AVocabSize]);
 end;
 
@@ -145,7 +147,7 @@ begin
 end;
 
 constructor TTaktBPETokenizer.Create(const AVocab, AMerges: TUTF8StringArray;
-  const ABOSId, AEOSId, ASepId, APadId, AMaskId, AUnknownId: Int32;
+  const ABOSId, AEOSId, ASeparatorId, APadId, AMaskId, AUnknownId: Int32;
   const ATokenTypes: TInt32Array);
 var
   I: Integer;
@@ -155,7 +157,7 @@ begin
   FVocab := AVocab;
   FBOSTokenId := ABOSId;
   FEOSTokenId := AEOSId;
-  FSepTokenId := ASepId;
+  FSeparatorTokenId := ASeparatorId;
   FPadTokenId := APadId;
   FMaskTokenId := AMaskId;
   FUnknownTokenId := AUnknownId;
@@ -169,6 +171,7 @@ begin
     FMergeRank.AddOrSetValue(AMerges[I], Int32(I));
 
   FChunkCache := TDictionary<UTF8String, TInt32Array>.Create;
+  FCacheLock := TCriticalSection.Create;
   BuildAddedTokens(ATokenTypes);
 end;
 
@@ -180,7 +183,7 @@ var
   TokenTypes: TInt32Array;
   BOSId: UInt32;
   EOSId: UInt32;
-  SepId: UInt32;
+  SeparatorId: UInt32;
   PadId: UInt32;
   MaskId: UInt32;
   UnknownId: UInt32;
@@ -202,10 +205,12 @@ begin
 
   RequireTokenId(AGGUF, 'tokenizer.ggml.bos_token_id', Length(Vocab), BOSId);
   RequireTokenId(AGGUF, 'tokenizer.ggml.eos_token_id', Length(Vocab), EOSId);
-  if not AGGUF.TryGetUInt32('tokenizer.ggml.seperator_token_id', SepId) then
-    if not AGGUF.TryGetUInt32('tokenizer.ggml.separator_token_id', SepId) then
-      SepId := EOSId;
-  if Integer(SepId) >= Length(Vocab) then
+  if not AGGUF.TryGetUInt32('tokenizer.ggml.seperator_token_id',
+    SeparatorId) then
+    if not AGGUF.TryGetUInt32('tokenizer.ggml.separator_token_id',
+      SeparatorId) then
+      SeparatorId := EOSId;
+  if SeparatorId >= UInt32(Length(Vocab)) then
     raise Exception.Create('GGUF separator token id out of vocab range');
   RequireTokenId(AGGUF, 'tokenizer.ggml.padding_token_id', Length(Vocab),
     PadId);
@@ -213,12 +218,13 @@ begin
   RequireTokenId(AGGUF, 'tokenizer.ggml.unknown_token_id', Length(Vocab),
     UnknownId);
 
-  Create(Vocab, Merges, Int32(BOSId), Int32(EOSId), Int32(SepId), Int32(PadId),
-    Int32(MaskId), Int32(UnknownId), TokenTypes);
+  Create(Vocab, Merges, Int32(BOSId), Int32(EOSId), Int32(SeparatorId),
+    Int32(PadId), Int32(MaskId), Int32(UnknownId), TokenTypes);
 end;
 
 destructor TTaktBPETokenizer.Destroy;
 begin
+  FCacheLock.Free;
   FChunkCache.Free;
   FMergeRank.Free;
   FTokenToId.Free;
@@ -288,8 +294,15 @@ var
   Symbols: TUTF8StringArray;
   I: Integer;
   TokenId: Int32;
+  Found: Boolean;
 begin
-  if FChunkCache.TryGetValue(AChunk, Result) then
+  FCacheLock.Acquire;
+  try
+    Found := FChunkCache.TryGetValue(AChunk, Result);
+  finally
+    FCacheLock.Release;
+  end;
+  if Found then
     Exit;
 
   Symbols := BytesToBPEUnicode(AChunk);
@@ -302,8 +315,13 @@ begin
     Result[I] := TokenId;
   end;
 
-  if FChunkCache.Count < CHUNK_CACHE_MAX_ENTRIES then
-    FChunkCache.AddOrSetValue(AChunk, Result);
+  FCacheLock.Acquire;
+  try
+    if FChunkCache.Count < CHUNK_CACHE_MAX_ENTRIES then
+      FChunkCache.AddOrSetValue(AChunk, Result);
+  finally
+    FCacheLock.Release;
+  end;
 end;
 
 procedure TTaktBPETokenizer.EncodePlainSegment(const ASegment: UTF8String;

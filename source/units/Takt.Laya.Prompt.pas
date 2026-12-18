@@ -179,7 +179,7 @@ begin
   SetLength(AEncoded.Tokens, 0);
   AppendSingleToken(AEncoded.Tokens, ATokenizer.BOSTokenId);
   AppendTokens(AEncoded.Tokens, HeadTokens, HeadBudget);
-  AppendSingleToken(AEncoded.Tokens, ATokenizer.SepTokenId);
+  AppendSingleToken(AEncoded.Tokens, ATokenizer.SeparatorTokenId);
 
   SetLength(AEncoded.MarkerPositions, OptionCount);
   for I := 0 to OptionCount - 1 do
@@ -188,7 +188,7 @@ begin
     AppendTokens(AEncoded.Tokens, OptionTokenLists[I],
       Length(OptionTokenLists[I]));
   end;
-  AppendSingleToken(AEncoded.Tokens, ATokenizer.SepTokenId);
+  AppendSingleToken(AEncoded.Tokens, ATokenizer.SeparatorTokenId);
 
   if Length(AEncoded.Tokens) >= AMaxSequenceLength then
   begin
@@ -199,7 +199,7 @@ begin
   StateRoom := Max(0, AMaxSequenceLength - Length(AEncoded.Tokens) - 1);
   StateTokens := ATokenizer.Encode(SanitizeMaskMarker(AState, MaskText));
   AppendTokens(AEncoded.Tokens, StateTokens, StateRoom);
-  AppendSingleToken(AEncoded.Tokens, ATokenizer.SepTokenId);
+  AppendSingleToken(AEncoded.Tokens, ATokenizer.SeparatorTokenId);
   Result := True;
 end;
 
