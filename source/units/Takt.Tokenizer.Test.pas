@@ -17,6 +17,7 @@ type
     procedure SetupTests; override;
     procedure TestGPT2PreTokenizerSplitting;
     procedure TestBPEMergesAndSpaceEncoding;
+    procedure TestAddedMultiSpaceTokensLongestMatch;
     procedure TestLayaPromptLayoutAndMaskSanitization;
   end;
 
@@ -91,6 +92,31 @@ begin
   end;
 end;
 
+procedure TTokenizerSuite.TestAddedMultiSpaceTokensLongestMatch;
+var
+  Vocab: TUTF8StringArray;
+  Merges: TUTF8StringArray;
+  TokenTypes: TInt32Array;
+  Tokenizer: TTaktBPETokenizer;
+  Tokens: TInt32Array;
+begin
+  Vocab := TUTF8StringArray.Create('[UNK]', 'a', 'b', '  ', '   ');
+  SetLength(Merges, 0);
+  TokenTypes := TInt32Array.Create(3, 1, 1, 4, 4);
+  Tokenizer := TTaktBPETokenizer.Create(Vocab, Merges, 0, 0, 0, 0, 0, 0,
+    TokenTypes);
+  try
+    Tokens := Tokenizer.Encode('   a  b');
+    Expect<Integer>(Length(Tokens)).ToBe(4);
+    Expect<Integer>(Tokens[0]).ToBe(4);
+    Expect<Integer>(Tokens[1]).ToBe(1);
+    Expect<Integer>(Tokens[2]).ToBe(3);
+    Expect<Integer>(Tokens[3]).ToBe(2);
+  finally
+    Tokenizer.Free;
+  end;
+end;
+
 procedure TTokenizerSuite.TestLayaPromptLayoutAndMaskSanitization;
 var
   Tokenizer: TTaktBPETokenizer;
@@ -137,6 +163,8 @@ begin
     TestGPT2PreTokenizerSplitting);
   Test('BPE merge ranks produce expected token ids',
     TestBPEMergesAndSpaceEncoding);
+  Test('added user-defined multi-space tokens match longest-first',
+    TestAddedMultiSpaceTokensLongestMatch);
   Test('Laya prompt layout places markers and sanitizes state',
     TestLayaPromptLayoutAndMaskSanitization);
 end;
