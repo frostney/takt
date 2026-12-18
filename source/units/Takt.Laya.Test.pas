@@ -9,6 +9,8 @@ uses
   Takt.Engine,
   Takt.GGUF,
   Takt.Laya,
+  Takt.Laya.Prompt,
+  Takt.Laya.Weights,
   Takt.Metal,
   Takt.Quant,
   TestingPascalLibrary;
@@ -30,6 +32,7 @@ type
     procedure TestSyntheticLayaCPUForwardAndBatch;
     procedure TestSyntheticLayaMetalMatchesCPU;
     procedure TestMalformedTensorShapeRejected;
+    procedure TestValidateLayaInputGuards;
     procedure TestUnloadRefusesSubsequentDecide;
   end;
 
@@ -121,6 +124,32 @@ begin
   Result := ((Integer(Mixed) / 32768.0) - 1.0) * AScale;
 end;
 
+function AppendTensorEntry(var ATensors: TTensorBlobArray;
+  const AName: UTF8String; const ADimensionZero, ADimensionOne: UInt64;
+  const ATensorType: UInt32; const AByteLength: Int64;
+  out AElementCount: Int64): Integer;
+begin
+  Result := Length(ATensors);
+  SetLength(ATensors, Result + 1);
+  ATensors[Result].Name := AName;
+  if ADimensionOne > 0 then
+  begin
+    ATensors[Result].DimensionCount := 2;
+    ATensors[Result].Dimensions[0] := ADimensionZero;
+    ATensors[Result].Dimensions[1] := ADimensionOne;
+    AElementCount := Int64(ADimensionZero * ADimensionOne);
+  end
+  else
+  begin
+    ATensors[Result].DimensionCount := 1;
+    ATensors[Result].Dimensions[0] := ADimensionZero;
+    ATensors[Result].Dimensions[1] := 0;
+    AElementCount := Int64(ADimensionZero);
+  end;
+  ATensors[Result].TensorType := ATensorType;
+  SetLength(ATensors[Result].Bytes, AByteLength);
+end;
+
 procedure AddFloat32Tensor(var ATensors: TTensorBlobArray;
   const AName: UTF8String; const ADimensionZero, ADimensionOne: UInt64;
   const ASeed: Integer; const AScale: Single; const AOffsetBias: Single = 0.0);
@@ -128,34 +157,17 @@ var
   Index: Integer;
   Count: Int64;
   I: Integer;
-  Sample: Single;
   Destination: PSingle;
 begin
-  Index := Length(ATensors);
-  SetLength(ATensors, Index + 1);
-  ATensors[Index].Name := AName;
   if ADimensionOne > 0 then
-  begin
-    ATensors[Index].DimensionCount := 2;
-    ATensors[Index].Dimensions[0] := ADimensionZero;
-    ATensors[Index].Dimensions[1] := ADimensionOne;
-    Count := Int64(ADimensionZero * ADimensionOne);
-  end
+    Count := Int64(ADimensionZero * ADimensionOne)
   else
-  begin
-    ATensors[Index].DimensionCount := 1;
-    ATensors[Index].Dimensions[0] := ADimensionZero;
-    ATensors[Index].Dimensions[1] := 0;
     Count := Int64(ADimensionZero);
-  end;
-  ATensors[Index].TensorType := GGML_TYPE_F32;
-  SetLength(ATensors[Index].Bytes, Count * SizeOf(Single));
+  Index := AppendTensorEntry(ATensors, AName, ADimensionZero, ADimensionOne,
+    GGML_TYPE_F32, Count * SizeOf(Single), Count);
   Destination := PSingle(@ATensors[Index].Bytes[0]);
   for I := 0 to Count - 1 do
-  begin
-    Sample := AOffsetBias + MakeDeterministicFloat(ASeed, I, AScale);
-    Destination[I] := Sample;
-  end;
+    Destination[I] := AOffsetBias + MakeDeterministicFloat(ASeed, I, AScale);
 end;
 
 procedure AddFloat16MatrixTensor(var ATensors: TTensorBlobArray;
@@ -167,15 +179,9 @@ var
   I: Integer;
   Destination: PUInt16;
 begin
-  Index := Length(ATensors);
-  SetLength(ATensors, Index + 1);
-  ATensors[Index].Name := AName;
-  ATensors[Index].DimensionCount := 2;
-  ATensors[Index].Dimensions[0] := AColumns;
-  ATensors[Index].Dimensions[1] := ARows;
-  ATensors[Index].TensorType := GGML_TYPE_F16;
   Count := Int64(AColumns * ARows);
-  SetLength(ATensors[Index].Bytes, Count * SizeOf(UInt16));
+  Index := AppendTensorEntry(ATensors, AName, AColumns, ARows, GGML_TYPE_F16,
+    Count * SizeOf(UInt16), Count);
   Destination := PUInt16(@ATensors[Index].Bytes[0]);
   for I := 0 to Count - 1 do
     Destination[I] := TaktSingleToHalf(MakeDeterministicFloat(ASeed, I, AScale));
@@ -194,16 +200,10 @@ var
   QuantizedValue: ShortInt;
   BlockOffset: Int64;
 begin
-  Index := Length(ATensors);
-  SetLength(ATensors, Index + 1);
-  ATensors[Index].Name := AName;
-  ATensors[Index].DimensionCount := 2;
-  ATensors[Index].Dimensions[0] := AColumns;
-  ATensors[Index].Dimensions[1] := ARows;
-  ATensors[Index].TensorType := GGML_TYPE_Q8_0;
   ElementCount := Int64(AColumns * ARows);
   BlockCount := ElementCount div Q8_0_BLOCK_ELEMENTS;
-  SetLength(ATensors[Index].Bytes, BlockCount * Q8_0_BLOCK_BYTES);
+  Index := AppendTensorEntry(ATensors, AName, AColumns, ARows, GGML_TYPE_Q8_0,
+    BlockCount * Q8_0_BLOCK_BYTES, ElementCount);
 
   ScaleBits := TaktSingleToHalf(AScale / 64.0);
   for BlockIndex := 0 to BlockCount - 1 do
@@ -230,25 +230,12 @@ var
   Bits: UInt32;
   Destination: PUInt16;
 begin
-  Index := Length(ATensors);
-  SetLength(ATensors, Index + 1);
-  ATensors[Index].Name := AName;
   if ADimensionOne > 0 then
-  begin
-    ATensors[Index].DimensionCount := 2;
-    ATensors[Index].Dimensions[0] := ADimensionZero;
-    ATensors[Index].Dimensions[1] := ADimensionOne;
-    Count := Int64(ADimensionZero * ADimensionOne);
-  end
+    Count := Int64(ADimensionZero * ADimensionOne)
   else
-  begin
-    ATensors[Index].DimensionCount := 1;
-    ATensors[Index].Dimensions[0] := ADimensionZero;
-    ATensors[Index].Dimensions[1] := 0;
     Count := Int64(ADimensionZero);
-  end;
-  ATensors[Index].TensorType := GGML_TYPE_BF16;
-  SetLength(ATensors[Index].Bytes, Count * SizeOf(UInt16));
+  Index := AppendTensorEntry(ATensors, AName, ADimensionZero, ADimensionOne,
+    GGML_TYPE_BF16, Count * SizeOf(UInt16), Count);
   Destination := PUInt16(@ATensors[Index].Bytes[0]);
   for I := 0 to Count - 1 do
   begin
@@ -403,8 +390,8 @@ begin
   WriteKVUInt32(Result, KVCount, 'modern-bert.decision.max_head_tokens', 192);
   WriteKVFloat32(Result, KVCount, 'modern-bert.attention.layer_norm_epsilon',
     1e-5);
-  // Non-default RoPE thetas and small sliding window (8) so metadata loading
-  // and local window masking are actively exercised.
+  // Non-default RoPE thetas, small sliding window (8), and bucketed choice.3_5
+  // temperature key so metadata loading and masking are actively exercised.
   WriteKVFloat32(Result, KVCount, 'modern-bert.rope.freq_base', 50000.0);
   WriteKVFloat32(Result, KVCount, 'modern-bert.rope.freq_base_swa', 2500.0);
   WriteKVUInt32(Result, KVCount, 'modern-bert.attention.sliding_window', 8);
@@ -412,6 +399,8 @@ begin
     3);
   WriteKVFloat32(Result, KVCount, 'modern-bert.decision.temperature.choice',
     1.5);
+  WriteKVFloat32(Result, KVCount, 'modern-bert.decision.temperature.choice.3_5',
+    1.25);
   WriteKVString(Result, KVCount, 'tokenizer.ggml.model', 'gpt2');
 
   WriteGGUFString(Result, 'tokenizer.ggml.tokens');
@@ -504,18 +493,33 @@ begin
       Decision.Answers[0].Probabilities[2].Probability;
     Expect<Boolean>(Abs(ProbabilitySum - 1.0) < 1e-6).ToBe(True);
 
-    // Pinned golden outputs verified independently against a pure-Python
-    // ModernBERT + DecisionHead reference implementation on this exact fixture.
+    // Pinned golden outputs from tests/laya-golden.py (pure-Python reference)
+    // covering choice (bucket temperature choice.3_5=1.25), score, and noul.
     Expect<string>(string(Decision.Answers[0].ChoiceKey)).ToBe('beta');
     Expect<Boolean>(
-      Abs(Decision.Answers[0].Probabilities[0].Probability - 0.310315) < 1e-4
+      Abs(Decision.Answers[0].Probabilities[0].Probability - 0.304739) < 1e-4
     ).ToBe(True);
     Expect<Boolean>(
-      Abs(Decision.Answers[0].Probabilities[1].Probability - 0.415733) < 1e-4
+      Abs(Decision.Answers[0].Probabilities[1].Probability - 0.432855) < 1e-4
     ).ToBe(True);
     Expect<Boolean>(
-      Abs(Decision.Answers[0].Probabilities[2].Probability - 0.273952) < 1e-4
+      Abs(Decision.Answers[0].Probabilities[2].Probability - 0.262407) < 1e-4
     ).ToBe(True);
+
+    Expect<Boolean>(
+      Abs(Decision.Answers[1].Probabilities[0].Probability - 0.472418) < 1e-4
+    ).ToBe(True);
+    Expect<Boolean>(
+      Abs(Decision.Answers[1].Probabilities[1].Probability - 0.527582) < 1e-4
+    ).ToBe(True);
+    Expect<Boolean>(
+      Abs(Decision.Answers[1].ScoreValue - 0.527582) < 1e-4
+    ).ToBe(True);
+
+    Expect<Boolean>(
+      Abs(Decision.Answers[2].NoulProbability - 0.509494) < 1e-4
+    ).ToBe(True);
+    Expect<Boolean>(Decision.Answers[2].NoulValue).ToBe(True);
 
     SetLength(Items, 2);
     Items[0].State := 'ab';
@@ -574,6 +578,13 @@ begin
         Expect<Boolean>(Difference < 1e-2).ToBe(True);
       end;
     end;
+    Expect<Boolean>(
+      Abs(MetalResult.Answers[1].ScoreValue - CPUResult.Answers[1].ScoreValue) < 1e-2
+    ).ToBe(True);
+    Expect<Boolean>(
+      Abs(MetalResult.Answers[2].NoulProbability -
+        CPUResult.Answers[2].NoulProbability) < 1e-2
+    ).ToBe(True);
   finally
     Stream.Free;
   end;
@@ -582,21 +593,71 @@ end;
 procedure TLayaSuite.TestMalformedTensorShapeRejected;
 var
   Stream: TMemoryStream;
-  Raised: Boolean;
+  ErrorMessage: string;
 begin
   Stream := BuildSyntheticLayaGGUFStream(True);
   try
-    Raised := False;
+    ErrorMessage := '';
     try
       TTaktLayaModel.CreateFromStream(Stream, tlbCPU, False);
     except
-      on Exception do
-        Raised := True;
+      on Error: Exception do
+        ErrorMessage := Error.Message;
     end;
-    Expect<Boolean>(Raised).ToBe(True);
+    Expect<Boolean>(Pos('shape mismatch', ErrorMessage) > 0).ToBe(True);
   finally
     Stream.Free;
   end;
+end;
+
+function ExpectValidateRaises(const AConfig: TLayaConfig;
+  const AEncoded: TLayaEncodedQuestion; const ASubstring: string): Boolean;
+begin
+  Result := False;
+  try
+    TaktValidateLayaInput(AConfig, AEncoded);
+  except
+    on Error: Exception do
+      Result := Pos(ASubstring, Error.Message) > 0;
+  end;
+end;
+
+procedure TLayaSuite.TestValidateLayaInputGuards;
+var
+  Config: TLayaConfig;
+  Encoded: TLayaEncodedQuestion;
+begin
+  Config := Default(TLayaConfig);
+  Config.VocabSize := 32;
+  Config.MaxSequenceLength := 4;
+
+  // Empty sequence
+  Encoded := Default(TLayaEncodedQuestion);
+  Expect<Boolean>(ExpectValidateRaises(Config, Encoded, 'empty sequence'))
+    .ToBe(True);
+
+  // Exceeds context length
+  Encoded.Tokens := [1, 2, 3, 4, 5];
+  Expect<Boolean>(ExpectValidateRaises(Config, Encoded, 'context length'))
+    .ToBe(True);
+
+  // Invalid question type index
+  Encoded.Tokens := [1, 2];
+  Encoded.QuestionTypeIndex := 3;
+  Expect<Boolean>(ExpectValidateRaises(Config, Encoded, 'Question type index'))
+    .ToBe(True);
+
+  // Out-of-vocab token id
+  Encoded.QuestionTypeIndex := 0;
+  Encoded.Tokens := [1, 32];
+  Expect<Boolean>(ExpectValidateRaises(Config, Encoded, 'vocab range'))
+    .ToBe(True);
+
+  // Out-of-bounds marker position
+  Encoded.Tokens := [1, 4];
+  Encoded.MarkerPositions := [2];
+  Expect<Boolean>(ExpectValidateRaises(Config, Encoded, 'Marker position'))
+    .ToBe(True);
 end;
 
 procedure TLayaSuite.TestUnloadRefusesSubsequentDecide;
@@ -635,6 +696,8 @@ begin
       TestSyntheticLayaMetalMatchesCPU, 'Metal GPU unavailable on this platform');
   Test('malformed GGUF tensor shape is rejected on load',
     TestMalformedTensorShapeRejected);
+  Test('TaktValidateLayaInput rejects invalid sequence, token, type, and marker bounds',
+    TestValidateLayaInputGuards);
   Test('unloaded Laya model safely refuses subsequent calls',
     TestUnloadRefusesSubsequentDecide);
 end;

@@ -4,28 +4,59 @@ unit Takt.Metal.Shaders;
 
 interface
 
+const
+  TAKT_METAL_MAX_HEAD_DIMENSION = 64;
+  TAKT_BIAS_MODE_RESIDUAL = 1;
+  TAKT_BIAS_MODE_RESIDUAL_AND_BIAS = 2;
+  TAKT_BIAS_MODE_BIAS_ONLY = 3;
+
 function TaktMetalShaderSource: UTF8String;
 
 implementation
 
+uses
+  SysUtils,
+
+  Takt.Quant;
+
 function TaktMetalShaderSource: UTF8String;
+var
+  HeaderDefines: UTF8String;
 begin
-  Result :=
+  HeaderDefines := UTF8String(
     '#include <metal_stdlib>'#10 +
     'using namespace metal;'#10 +
-    #10 +
+    '#define TAKT_Q8_BLOCK_ELEMENTS ' + IntToStr(Q8_0_BLOCK_ELEMENTS) + 'u'#10 +
+    '#define TAKT_Q8_BLOCK_BYTES ' + IntToStr(Q8_0_BLOCK_BYTES) + 'u'#10 +
+    '#define TAKT_MAX_HEAD_DIMENSION ' +
+      IntToStr(TAKT_METAL_MAX_HEAD_DIMENSION) + 'u'#10 +
+    '#define TAKT_BIAS_MODE_RESIDUAL ' +
+      IntToStr(TAKT_BIAS_MODE_RESIDUAL) + 'u'#10 +
+    '#define TAKT_BIAS_MODE_RESIDUAL_AND_BIAS ' +
+      IntToStr(TAKT_BIAS_MODE_RESIDUAL_AND_BIAS) + 'u'#10 +
+    '#define TAKT_BIAS_MODE_BIAS_ONLY ' +
+      IntToStr(TAKT_BIAS_MODE_BIAS_ONLY) + 'u'#10#10);
+
+  Result := HeaderDefines +
     'static inline float decode_q8_0_element('#10 +
     '    device const uchar* raw, uint element_index) {'#10 +
-    '  uint block_index = element_index >> 5;'#10 +
-    '  uint lane = element_index & 31u;'#10 +
-    '  device const uchar* block_ptr = raw + block_index * 34u;'#10 +
+    '  uint block_index = element_index / TAKT_Q8_BLOCK_ELEMENTS;'#10 +
+    '  uint lane = element_index % TAKT_Q8_BLOCK_ELEMENTS;'#10 +
+    '  device const uchar* block_ptr = raw + block_index * TAKT_Q8_BLOCK_BYTES;'#10 +
     '  ushort scale_bits = (ushort)block_ptr[0] | ((ushort)block_ptr[1] << 8);'#10 +
     '  float scale = float(as_type<half>(scale_bits));'#10 +
     '  int8_t quantized = as_type<int8_t>(block_ptr[2u + lane]);'#10 +
     '  return scale * float(quantized);'#10 +
     '}'#10 +
     #10 +
-    'static inline float reduce_sum_256('#10 +
+    'static inline float decode_embedding_element('#10 +
+    '    device const uchar* emb_raw, uint element_index, uint is_q8) {'#10 +
+    '  return (is_q8 != 0u)'#10 +
+    '    ? decode_q8_0_element(emb_raw, element_index)'#10 +
+    '    : float(((device const half*)emb_raw)[element_index]);'#10 +
+    '}'#10 +
+    #10 +
+    'static inline float reduce_sum('#10 +
     '    threadgroup float* scratch, float value, uint tid, uint tg_size) {'#10 +
     '  scratch[tid] = value;'#10 +
     '  threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
@@ -65,27 +96,22 @@ begin
     '    uint tg_size [[threads_per_threadgroup]]) {'#10 +
     '  if (row >= p.seq_len) return;'#10 +
     '  threadgroup float shared_sum[256];'#10 +
-    '  uint tok = (uint)token_ids[row];'#10 +
+    '  uint tok_base = (uint)token_ids[row] * p.hidden;'#10 +
     '  float local_sum = 0.0f;'#10 +
     '  for (uint c = tid; c < p.hidden; c += tg_size) {'#10 +
-    '    uint elem = tok * p.hidden + c;'#10 +
-    '    float v = (p.is_q8 != 0u)'#10 +
-    '      ? decode_q8_0_element(emb_raw, elem)'#10 +
-    '      : float(((device const half*)emb_raw)[elem]);'#10 +
-    '    out_buf[row * p.hidden + c] = half(v);'#10 +
-    '    local_sum += v;'#10 +
+    '    local_sum += decode_embedding_element(emb_raw, tok_base + c, p.is_q8);'#10 +
     '  }'#10 +
-    '  float mean = reduce_sum_256(shared_sum, local_sum, tid, tg_size) / float(p.hidden);'#10 +
+    '  float mean = reduce_sum(shared_sum, local_sum, tid, tg_size) / float(p.hidden);'#10 +
     '  float local_var = 0.0f;'#10 +
     '  for (uint c = tid; c < p.hidden; c += tg_size) {'#10 +
-    '    float d = float(out_buf[row * p.hidden + c]) - mean;'#10 +
+    '    float d = decode_embedding_element(emb_raw, tok_base + c, p.is_q8) - mean;'#10 +
     '    local_var += d * d;'#10 +
     '  }'#10 +
-    '  float variance = reduce_sum_256(shared_sum, local_var, tid, tg_size) / float(p.hidden);'#10 +
+    '  float variance = reduce_sum(shared_sum, local_var, tid, tg_size) / float(p.hidden);'#10 +
     '  float inv_std = rsqrt(variance + p.eps);'#10 +
     '  for (uint c = tid; c < p.hidden; c += tg_size) {'#10 +
-    '    float v = (float(out_buf[row * p.hidden + c]) - mean) * inv_std * norm_w[c];'#10 +
-    '    out_buf[row * p.hidden + c] = half(v);'#10 +
+    '    float v = decode_embedding_element(emb_raw, tok_base + c, p.is_q8);'#10 +
+    '    out_buf[row * p.hidden + c] = half((v - mean) * inv_std * norm_w[c]);'#10 +
     '  }'#10 +
     '}'#10 +
     #10 +
@@ -110,13 +136,13 @@ begin
     '  uint base = row * p.cols;'#10 +
     '  float s = 0.0f;'#10 +
     '  for (uint c = tid; c < p.cols; c += tg_size) s += float(inp[base + c]);'#10 +
-    '  float mean = reduce_sum_256(scratch, s, tid, tg_size) / float(p.cols);'#10 +
+    '  float mean = reduce_sum(scratch, s, tid, tg_size) / float(p.cols);'#10 +
     '  float v = 0.0f;'#10 +
     '  for (uint c = tid; c < p.cols; c += tg_size) {'#10 +
     '    float d = float(inp[base + c]) - mean;'#10 +
     '    v += d * d;'#10 +
     '  }'#10 +
-    '  float variance = reduce_sum_256(scratch, v, tid, tg_size) / float(p.cols);'#10 +
+    '  float variance = reduce_sum(scratch, v, tid, tg_size) / float(p.cols);'#10 +
     '  float inv_std = rsqrt(variance + p.eps);'#10 +
     '  for (uint c = tid; c < p.cols; c += tg_size) {'#10 +
     '    float y = (float(inp[base + c]) - mean) * inv_std * w[c];'#10 +
@@ -142,9 +168,9 @@ begin
     '  if (gid >= total) return;'#10 +
     '  uint col = gid % p.cols;'#10 +
     '  float x = float(target[gid]);'#10 +
-    '  if (p.add_residual == 1u) x += float(residual[gid]);'#10 +
-    '  if (p.add_residual == 2u) x += float(residual[gid]) + bias[col];'#10 +
-    '  if (p.add_residual == 3u) x += bias[col];'#10 +
+    '  if (p.add_residual == TAKT_BIAS_MODE_RESIDUAL) x += float(residual[gid]);'#10 +
+    '  if (p.add_residual == TAKT_BIAS_MODE_RESIDUAL_AND_BIAS) x += float(residual[gid]) + bias[col];'#10 +
+    '  if (p.add_residual == TAKT_BIAS_MODE_BIAS_ONLY) x += bias[col];'#10 +
     '  if (p.apply_relu != 0u && x < 0.0f) x = 0.0f;'#10 +
     '  target[gid] = half(x);'#10 +
     '}'#10 +
@@ -226,7 +252,7 @@ begin
     '  uint q_pos = tg_pos.x;'#10 +
     '  uint head = tg_pos.y;'#10 +
     '  if (q_pos >= p.seq_len || head >= p.num_heads) return;'#10 +
-    '  threadgroup float dot_scratch[64];'#10 +
+    '  threadgroup float dot_scratch[TAKT_MAX_HEAD_DIMENSION];'#10 +
     '  uint head_base = head * p.seq_len * p.head_dim;'#10 +
     '  float q_val = (tid < p.head_dim) ? float(q_buf[head_base + q_pos * p.head_dim + tid]) : 0.0f;'#10 +
     '  uint start_k = 0u;'#10 +
@@ -242,14 +268,8 @@ begin
     '  for (uint k_pos = start_k; k_pos < end_k; ++k_pos) {'#10 +
     '    uint k_off = head_base + k_pos * p.head_dim + tid;'#10 +
     '    float k_val = (tid < p.head_dim) ? float(k_buf[k_off]) : 0.0f;'#10 +
-    '    dot_scratch[tid] = q_val * k_val;'#10 +
-    '    threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
-    '    for (uint s = 32u; s > 0u; s >>= 1) {'#10 +
-    '      if (tid < s) dot_scratch[tid] += dot_scratch[tid + s];'#10 +
-    '      threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
-    '    }'#10 +
-    '    float score = dot_scratch[0] * p.scale;'#10 +
-    '    threadgroup_barrier(mem_flags::mem_threadgroup);'#10 +
+    '    float dot_sum = reduce_sum(dot_scratch, q_val * k_val, tid, TAKT_MAX_HEAD_DIMENSION);'#10 +
+    '    float score = dot_sum * p.scale;'#10 +
     '    float m_new = max(m_val, score);'#10 +
     '    float alpha = exp(m_val - m_new);'#10 +
     '    float prob = exp(score - m_new);'#10 +

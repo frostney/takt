@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Numerical parity harness comparing takt against llama-server /v1/systemone."""
+"""Numerical parity harness comparing takt against llama-server /v1/systemone.
+
+Score questions return an expected ordinal index in [0, N - 1], so probability
+differences are checked against --tolerance while expected-score differences
+are checked against --score-tolerance.
+"""
 
 import argparse
 import json
@@ -102,9 +107,11 @@ def verify_server_model(endpoint: str, model_path: str, timeout: float) -> None:
     )
     with urllib.request.urlopen(models_url, timeout=timeout) as resp:
         data = json.loads(resp.read())
-    ids = [entry.get("id", "") for entry in data.get("data", [])]
+    ids = [entry.get("id", "") for entry in data.get("data", []) if entry.get("id")]
+    if not ids:
+        raise AssertionError(f"llama-server {models_url} returned no loaded models")
     expected_base = os.path.basename(model_path).lower()
-    if ids and not any(expected_base in os.path.basename(mid).lower() for mid in ids):
+    if not any(expected_base in os.path.basename(mid).lower() for mid in ids):
         raise AssertionError(
             f"llama-server models {ids} do not match expected model file {expected_base}"
         )
@@ -121,6 +128,12 @@ def main() -> int:
     )
     parser.add_argument("--backend", default="metal", choices=["auto", "metal", "cpu"])
     parser.add_argument("--tolerance", type=float, default=0.01)
+    parser.add_argument(
+        "--score-tolerance",
+        type=float,
+        default=0.02,
+        help="Max allowed diff for expected score value (scale [0, N-1])",
+    )
     parser.add_argument("--timeout", type=float, default=30.0)
     args = parser.parse_args()
 
@@ -192,13 +205,15 @@ def main() -> int:
                 )
 
     print(
-        f"\nMax probability diff: {max_diff:.5f}, max score diff: {max_score_diff:.5f} "
-        f"(tolerance {args.tolerance})"
+        f"\nMax probability diff: {max_diff:.5f} (tolerance {args.tolerance}), "
+        f"max score diff: {max_score_diff:.5f} (tolerance {args.score_tolerance})"
     )
     if max_diff >= args.tolerance:
         raise AssertionError(f"Max probability diff {max_diff:.5f} >= {args.tolerance}")
-    if max_score_diff >= args.tolerance:
-        raise AssertionError(f"Max score diff {max_score_diff:.5f} >= {args.tolerance}")
+    if max_score_diff >= args.score_tolerance:
+        raise AssertionError(
+            f"Max score diff {max_score_diff:.5f} >= {args.score_tolerance}"
+        )
     return 0
 
 

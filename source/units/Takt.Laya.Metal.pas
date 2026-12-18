@@ -15,7 +15,6 @@ type
   TMetalWeightMatrix = record
     Buffer: TTaktMetalBuffer;
     IsQ8: Boolean;
-    ByteSize: Int64;
   end;
 
   TMetalEncoderLayer = record
@@ -64,6 +63,9 @@ type
       const AName: UTF8String; const ADimensionZero,
       ADimensionOne: UInt64): TMetalWeightMatrix;
     procedure ReleaseMatrix(var AMatrix: TMetalWeightMatrix);
+    function TokenTypeBuffer(const ATypeIndex: Integer): TTaktMetalBuffer;
+    function EncoderLayer(const AIndex: Integer): TMetalEncoderLayer;
+    function DecisionLayer(const AIndex: Integer): TMetalDecisionLayer;
   public
     constructor CreateFromGGUF(const AGGUF: TTaktGGUFFile;
       const AConfig: TLayaConfig);
@@ -78,9 +80,6 @@ type
     property DummyBuffer: TTaktMetalBuffer read FDummyBuffer;
     property MaxWeightElements: Int64 read FMaxWeightElements;
     property ResidentBytes: Int64 read FResidentBytes;
-    function TokenTypeBuffer(const ATypeIndex: Integer): TTaktMetalBuffer;
-    function EncoderLayer(const AIndex: Integer): TMetalEncoderLayer;
-    function DecisionLayer(const AIndex: Integer): TMetalDecisionLayer;
   end;
 
   TLayaMetalWorkspace = class
@@ -136,6 +135,7 @@ uses
 
   Takt.CPU.Math,
   Takt.Laya.CPU,
+  Takt.Metal.Shaders,
   Takt.Quant;
 
 type
@@ -186,16 +186,11 @@ function TLayaMetalWeights.UploadFloat32Tensor(const AGGUF: TTaktGGUFFile;
   const AName: UTF8String; const ADimensionZero,
   ADimensionOne: UInt64): TTaktMetalBuffer;
 var
-  TensorInfo: TGGUFTensorInfo;
   Values: TSingleArray;
   ByteCount: Int64;
 begin
-  TensorInfo := TaktRequireTensorShape(AGGUF, AName, ADimensionZero,
+  Values := TaktRequireTensorFloat32Shaped(AGGUF, AName, ADimensionZero,
     ADimensionOne);
-  if (not AGGUF.ReadTensorFloat32(AName, Values)) or
-    (Int64(Length(Values)) <> TensorInfo.ElementCount) then
-    raise Exception.CreateFmt('Laya GGUF failed to read tensor "%s"',
-      [string(AName)]);
   ByteCount := Int64(Length(Values)) * SizeOf(Single);
   Result := FMetal.CreateBufferWithBytes(@Values[0], NativeUInt(ByteCount));
   Inc(FResidentBytes, ByteCount);
@@ -209,6 +204,7 @@ var
   RawBytes: TBytes;
   FloatValues: TSingleArray;
   HalfValues: array of UInt16;
+  ByteSize: Int64;
   I: Integer;
 begin
   Result := Default(TMetalWeightMatrix);
@@ -224,25 +220,24 @@ begin
     if not AGGUF.ReadTensorRaw(AName, RawBytes) then
       raise Exception.CreateFmt('Failed to read tensor "%s"', [string(AName)]);
     Result.IsQ8 := TensorInfo.TensorType = GGML_TYPE_Q8_0;
-    Result.ByteSize := Length(RawBytes);
+    ByteSize := Length(RawBytes);
     Result.Buffer := FMetal.CreateBufferWithBytes(@RawBytes[0],
-      NativeUInt(Result.ByteSize));
-    Inc(FResidentBytes, Result.ByteSize);
+      NativeUInt(ByteSize));
+    Inc(FResidentBytes, ByteSize);
     Exit;
   end;
 
   // Convert F32/BF16 matrices to FP16 for native MPSMatrixMultiplication.
-  if (not AGGUF.ReadTensorFloat32(AName, FloatValues)) or
-    (Int64(Length(FloatValues)) <> TensorInfo.ElementCount) then
-    raise Exception.CreateFmt('Failed to read tensor "%s"', [string(AName)]);
+  FloatValues := TaktRequireTensorFloat32Shaped(AGGUF, AName, ADimensionZero,
+    ADimensionOne);
   SetLength(HalfValues, Length(FloatValues));
   for I := 0 to High(FloatValues) do
     HalfValues[I] := TaktSingleToHalf(FloatValues[I]);
   Result.IsQ8 := False;
-  Result.ByteSize := Int64(Length(HalfValues)) * SizeOf(UInt16);
+  ByteSize := Int64(Length(HalfValues)) * SizeOf(UInt16);
   Result.Buffer := FMetal.CreateBufferWithBytes(@HalfValues[0],
-    NativeUInt(Result.ByteSize));
-  Inc(FResidentBytes, Result.ByteSize);
+    NativeUInt(ByteSize));
+  Inc(FResidentBytes, ByteSize);
 end;
 
 procedure TLayaMetalWeights.ReleaseMatrix(var AMatrix: TMetalWeightMatrix);
@@ -264,10 +259,10 @@ var
   OptionalInfo: TGGUFTensorInfo;
 begin
   inherited Create;
-  if AConfig.HeadDimension > LAYA_METAL_MAX_HEAD_DIMENSION then
+  if AConfig.HeadDimension > TAKT_METAL_MAX_HEAD_DIMENSION then
     raise Exception.CreateFmt(
       'Laya Metal backend supports head dimension <= %d (got %d)',
-      [LAYA_METAL_MAX_HEAD_DIMENSION, AConfig.HeadDimension]);
+      [TAKT_METAL_MAX_HEAD_DIMENSION, AConfig.HeadDimension]);
 
   FConfig := AConfig;
   FMetal := TTaktMetalContext.Create;
@@ -288,11 +283,8 @@ begin
     Hidden);
   FOutputNorm := UploadFloat32Tensor(AGGUF, 'output_norm.weight', Hidden);
 
-  TaktRequireTensorShape(AGGUF, 'token_types.weight', Hidden,
-    LAYA_TOKEN_TYPE_COUNT);
-  if (not AGGUF.ReadTensorFloat32('token_types.weight', TokenTypes)) or
-    (Int64(Length(TokenTypes)) <> Int64(Hidden * LAYA_TOKEN_TYPE_COUNT)) then
-    raise Exception.Create('Laya GGUF failed to read token_types.weight');
+  TokenTypes := TaktRequireTensorFloat32Shaped(AGGUF, 'token_types.weight',
+    Hidden, LAYA_TOKEN_TYPE_COUNT);
   HiddenBytes := NativeUInt(AConfig.HiddenSize) * SizeOf(Single);
   for I := 0 to LAYA_TOKEN_TYPE_COUNT - 1 do
   begin
@@ -489,6 +481,8 @@ begin
   NewCapacity := Max(64, ASequenceLength);
   if NewCapacity < PreviousCapacity * 2 then
     NewCapacity := PreviousCapacity * 2;
+  NewCapacity := Min(NewCapacity,
+    Max(ASequenceLength, FWeights.Config.MaxSequenceLength));
 
   Hidden := NativeUInt(FWeights.Config.HiddenSize);
   MaxUpWidth := NativeUInt(Max(FWeights.Config.EncoderIntermediateSize * 2,
@@ -663,7 +657,7 @@ begin
     SizeOf(AttentionParameters), 4);
   Metal.DispatchThreadgroups(Encoder,
     TaktMTLSizeMake(ASequenceLength, HeadCount, 1),
-    TaktMTLSizeMake(LAYA_METAL_MAX_HEAD_DIMENSION, 1, 1));
+    TaktMTLSizeMake(TAKT_METAL_MAX_HEAD_DIMENSION, 1, 1));
   Metal.EndComputeEncoder(Encoder);
 end;
 
@@ -731,7 +725,7 @@ begin
     Layer.AttentionOutput.Buffer, Layer.AttentionOutput.IsQ8,
     FWeightScratchF16, FProjectionBuffer, ASequenceLength, Hidden, Hidden);
   EncodeBiasResidualReLU(ACommandBuffer, FHiddenBuffer, FProjectionBuffer, nil,
-    ASequenceLength, Hidden, 1, 0);
+    ASequenceLength, Hidden, TAKT_BIAS_MODE_RESIDUAL, 0);
 
   EncodeLayerNorm(ACommandBuffer, FHiddenBuffer, Layer.FFNNorm, nil,
     FNormedBuffer, ASequenceLength, Hidden, False);
@@ -743,7 +737,7 @@ begin
     Layer.FFNDown.Buffer, Layer.FFNDown.IsQ8, FWeightScratchF16,
     FProjectionBuffer, ASequenceLength, IntermediateSize, Hidden);
   EncodeBiasResidualReLU(ACommandBuffer, FHiddenBuffer, FProjectionBuffer, nil,
-    ASequenceLength, Hidden, 1, 0);
+    ASequenceLength, Hidden, TAKT_BIAS_MODE_RESIDUAL, 0);
 end;
 
 procedure TLayaMetalWorkspace.EncodeDecisionLayer(
@@ -776,7 +770,8 @@ begin
     Layer.AttentionOutput.Buffer, Layer.AttentionOutput.IsQ8,
     FWeightScratchF16, FProjectionBuffer, ASequenceLength, Hidden, Hidden);
   EncodeBiasResidualReLU(ACommandBuffer, FHiddenBuffer, FProjectionBuffer,
-    Layer.AttentionOutputBias, ASequenceLength, Hidden, 2, 0);
+    Layer.AttentionOutputBias, ASequenceLength, Hidden,
+    TAKT_BIAS_MODE_RESIDUAL_AND_BIAS, 0);
 
   EncodeLayerNorm(ACommandBuffer, FHiddenBuffer, Layer.FFNNorm,
     Layer.FFNNormBias, FNormedBuffer, ASequenceLength, Hidden, True);
@@ -784,12 +779,13 @@ begin
     Layer.FFNUp.IsQ8, FWeightScratchF16, FFFNUpBuffer, ASequenceLength, Hidden,
     IntermediateSize);
   EncodeBiasResidualReLU(ACommandBuffer, FFFNUpBuffer, nil, Layer.FFNUpBias,
-    ASequenceLength, IntermediateSize, 3, 1);
+    ASequenceLength, IntermediateSize, TAKT_BIAS_MODE_BIAS_ONLY, 1);
   Metal.EncodeLinearF16OrQ8(ACommandBuffer, FFFNUpBuffer, Layer.FFNDown.Buffer,
     Layer.FFNDown.IsQ8, FWeightScratchF16, FProjectionBuffer, ASequenceLength,
     IntermediateSize, Hidden);
   EncodeBiasResidualReLU(ACommandBuffer, FHiddenBuffer, FProjectionBuffer,
-    Layer.FFNDownBias, ASequenceLength, Hidden, 2, 0);
+    Layer.FFNDownBias, ASequenceLength, Hidden,
+    TAKT_BIAS_MODE_RESIDUAL_AND_BIAS, 0);
 end;
 
 function TLayaMetalWorkspace.RunForward(
@@ -827,7 +823,7 @@ begin
       FHiddenBuffer, UInt32(SequenceLength), UInt32(Hidden), False);
     EncodeBiasResidualReLU(CommandBuffer, FHiddenBuffer, nil,
       FWeights.TokenTypeBuffer(AEncoded.QuestionTypeIndex),
-      UInt32(SequenceLength), UInt32(Hidden), 3, 0);
+      UInt32(SequenceLength), UInt32(Hidden), TAKT_BIAS_MODE_BIAS_ONLY, 0);
 
     for LayerIndex := 0 to FWeights.Config.DecisionLayerCount - 1 do
       EncodeDecisionLayer(CommandBuffer, LayerIndex, UInt32(SequenceLength));

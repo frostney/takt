@@ -67,6 +67,58 @@ begin
     'invalid --backend "%s" (expected auto, metal, or cpu)', [AValue]);
 end;
 
+function StringInArray(const AValue: string;
+  const AAllowed: array of string): Boolean;
+var
+  I: Integer;
+begin
+  for I := Low(AAllowed) to High(AAllowed) do
+    if AAllowed[I] = AValue then
+      Exit(True);
+  Result := False;
+end;
+
+procedure ValidateCommandArguments(
+  const ABooleanFlags, AValueFlags: array of string;
+  const AMaxPositionals: Integer; out AFirstPositional: string);
+var
+  I: Integer;
+  Argument: string;
+  NextValue: string;
+  PositionalCount: Integer;
+begin
+  AFirstPositional := '';
+  PositionalCount := 0;
+  I := 2;
+  while I <= ParamCount do
+  begin
+    Argument := ParamStr(I);
+    if StringInArray(Argument, ABooleanFlags) then
+      Inc(I)
+    else if StringInArray(Argument, AValueFlags) then
+    begin
+      if I >= ParamCount then
+        raise EUsageError.CreateFmt('missing value for %s', [Argument]);
+      NextValue := ParamStr(I + 1);
+      if Copy(NextValue, 1, 2) = '--' then
+        raise EUsageError.CreateFmt('missing value for %s (got flag %s)',
+          [Argument, NextValue]);
+      Inc(I, 2);
+    end
+    else if Copy(Argument, 1, 1) = '-' then
+      raise EUsageError.CreateFmt('unknown flag "%s"', [Argument])
+    else
+    begin
+      Inc(PositionalCount);
+      if PositionalCount > AMaxPositionals then
+        raise EUsageError.CreateFmt('unexpected argument "%s"', [Argument]);
+      if PositionalCount = 1 then
+        AFirstPositional := Argument;
+      Inc(I);
+    end;
+  end;
+end;
+
 function HasFlag(const AFlag: string): Boolean;
 var
   I: Integer;
@@ -120,9 +172,12 @@ end;
 
 function RunInfo: Integer;
 var
+  UnusedPositional: string;
   Model: ITaktModel;
 begin
   try
+    ValidateCommandArguments(['--reference'],
+      ['--model', '--backend', '--sha256'], 0, UnusedPositional);
     Model := LoadRequestedModel;
     WriteLn(string(TaktModelInfoToJSON(Model.Info)));
     Result := 0;
@@ -146,13 +201,10 @@ var
   ExpectedHash: UTF8String;
   ActualHash: UTF8String;
 begin
-  if ParamCount < 2 then
-  begin
-    WriteLn(StdErr, 'takt verify: missing file path');
-    Exit(2);
-  end;
-  FilePath := ParamStr(2);
   try
+    ValidateCommandArguments([], ['--sha256'], 1, FilePath);
+    if FilePath = '' then
+      raise EUsageError.Create('missing file path');
     ExpectedHash := UTF8String(GetFlagValue('--sha256'));
   except
     on Error: EUsageError do
@@ -182,6 +234,7 @@ end;
 
 function RunDecide: Integer;
 var
+  UnusedPositional: string;
   RequestJSON: UTF8String;
   State: UTF8String;
   Questions: TTaktQuestionArray;
@@ -191,6 +244,10 @@ var
   DecisionResult: TTaktDecisionResult;
 begin
   try
+    ValidateCommandArguments(['--stdin', '--reference'],
+      ['--model', '--backend', '--sha256'], 0, UnusedPositional);
+    if not HasFlag('--stdin') then
+      raise EUsageError.Create('missing required --stdin flag');
     Model := LoadRequestedModel;
   except
     on Error: EUsageError do
@@ -232,6 +289,7 @@ end;
 
 function RunBench: Integer;
 var
+  UnusedPositional: string;
   Model: ITaktModel;
   Engine: IDecisionEngine;
   Questions: TTaktQuestionArray;
@@ -243,6 +301,8 @@ var
   ElapsedMilliseconds: Double;
 begin
   try
+    ValidateCommandArguments(['--reference'],
+      ['--model', '--backend', '--sha256', '--runs'], 0, UnusedPositional);
     RunsText := GetFlagValue('--runs', '10');
     if (not TryStrToInt(RunsText, Runs)) or (Runs < 1) then
       raise EUsageError.CreateFmt(
@@ -315,15 +375,19 @@ end;
 
 function RunFetch: Integer;
 var
+  UnusedPositional: string;
   TargetPath: string;
   PartPath: string;
   URL: string;
   ExpectedHash: UTF8String;
   ActualHash: UTF8String;
+  CurlPath: string;
   OutputText: string;
   CommandSucceeded: Boolean;
 begin
   try
+    ValidateCommandArguments([], ['--output', '--url', '--sha256'], 0,
+      UnusedPositional);
     TargetPath := GetFlagValue('--output');
     if TargetPath = '' then
       TargetPath := IncludeTrailingPathDelimiter(TaktDefaultCacheDirectory) +
@@ -343,36 +407,35 @@ begin
     end;
   end;
 
+  CurlPath := ExeSearch('curl', GetEnvironmentVariable('PATH'));
+  if CurlPath = '' then
+  begin
+    WriteLn(StdErr, 'takt fetch: curl executable not found on PATH');
+    Exit(1);
+  end;
+
   ForceDirectories(ExtractFileDir(ExpandFileName(TargetPath)));
   PartPath := TargetPath + '.part';
   if FileExists(PartPath) then
     DeleteFile(PartPath);
 
   WriteLn('fetching ', URL, ' -> ', TargetPath);
-  try
-    CommandSucceeded := RunCommand('curl', [
-      '-fSL',
-      '--proto', '=https',
-      '--proto-redir', '=https',
-      '-o', PartPath,
-      '--',
-      URL
-    ], OutputText);
-  except
-    on Error: Exception do
-    begin
-      if FileExists(PartPath) then
-        DeleteFile(PartPath);
-      WriteLn(StdErr, 'takt fetch: failed to invoke curl: ', Error.Message);
-      Exit(1);
-    end;
-  end;
+  CommandSucceeded := RunCommand(CurlPath, [
+    '-fsSL',
+    '--proto', '=https',
+    '--proto-redir', '=https',
+    '-o', PartPath,
+    '--',
+    URL
+  ], OutputText, [poStderrToOutPut]);
 
   if not CommandSucceeded then
   begin
     if FileExists(PartPath) then
       DeleteFile(PartPath);
-    WriteLn(StdErr, 'takt fetch: curl failed: ', OutputText);
+    if Trim(OutputText) = '' then
+      OutputText := 'non-zero exit status from curl';
+    WriteLn(StdErr, 'takt fetch: curl failed: ', Trim(OutputText));
     Exit(1);
   end;
 

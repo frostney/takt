@@ -12,7 +12,6 @@ uses
 
 const
   LAYA_TOKEN_TYPE_COUNT = 3;
-  LAYA_METAL_MAX_HEAD_DIMENSION = 64;
 
 type
   TLayaTemperatureEntry = record
@@ -97,8 +96,6 @@ type
 function TaktParseLayaConfig(const AGGUF: TTaktGGUFFile): TLayaConfig;
 function TaktLayaTemperature(const AConfig: TLayaConfig;
   const AKind: TTaktQuestionKind; const AOptionCount: Integer): Double;
-function TaktLayaIsLocalLayer(const AConfig: TLayaConfig;
-  const ALayerIndex: Integer): Boolean;
 procedure TaktLayaLayerAttentionParameters(const AConfig: TLayaConfig;
   const ALayerIndex: Integer; out ARoPETheta: Double;
   out AWindowHalfWidth: Integer);
@@ -107,6 +104,9 @@ function TaktLayaBlockTensorName(const ALayerIndex: Integer;
 function TaktRequireTensorShape(const AGGUF: TTaktGGUFFile;
   const AName: UTF8String; const ADimensionZero: UInt64;
   const ADimensionOne: UInt64 = 0): TGGUFTensorInfo;
+function TaktRequireTensorFloat32Shaped(const AGGUF: TTaktGGUFFile;
+  const AName: UTF8String; const ADimensionZero: UInt64;
+  const ADimensionOne: UInt64 = 0): TSingleArray;
 procedure TaktValidateLayaInput(const AConfig: TLayaConfig;
   const AEncoded: TLayaEncodedQuestion);
 procedure TaktLoadLayaScorerWeights(const AGGUF: TTaktGGUFFile;
@@ -191,9 +191,9 @@ begin
       [string(AName), ADimensionZero, ADimensionOne, Result.ElementCount]);
 end;
 
-function RequireTensorFloat32Shaped(const AGGUF: TTaktGGUFFile;
+function TaktRequireTensorFloat32Shaped(const AGGUF: TTaktGGUFFile;
   const AName: UTF8String; const ADimensionZero: UInt64;
-  const ADimensionOne: UInt64 = 0): TSingleArray;
+  const ADimensionOne: UInt64): TSingleArray;
 var
   TensorInfo: TGGUFTensorInfo;
 begin
@@ -209,7 +209,8 @@ function DetectPrimaryQuantization(const AGGUF: TTaktGGUFFile): UTF8String;
 var
   TensorInfo: TGGUFTensorInfo;
 begin
-  if AGGUF.TryFindTensor('blk.0.attn_qkv.weight', TensorInfo) then
+  if AGGUF.TryFindTensor(TaktLayaBlockTensorName(0, 'attn_qkv.weight'),
+    TensorInfo) then
     case TensorInfo.TensorType of
       GGML_TYPE_F32:
         Exit('F32');
@@ -359,8 +360,13 @@ begin
     Result.LocalRoPETheta := 10000.0;
 
   if AGGUF.TryGetUInt32('modern-bert.attention.sliding_window', RawUInt) then
+  begin
     Result.SlidingWindow := SafeUInt32ToInteger(
-      'modern-bert.attention.sliding_window', RawUInt)
+      'modern-bert.attention.sliding_window', RawUInt);
+    if Result.SlidingWindow = 1 then
+      raise Exception.Create(
+        'Laya GGUF modern-bert.attention.sliding_window must be 0 or >= 2');
+  end
   else
     Result.SlidingWindow := 128;
 
@@ -407,7 +413,7 @@ begin
   Result := 1.0;
 end;
 
-function TaktLayaIsLocalLayer(const AConfig: TLayaConfig;
+function IsLocalLayer(const AConfig: TLayaConfig;
   const ALayerIndex: Integer): Boolean;
 begin
   if (AConfig.SlidingWindow <= 0) or (AConfig.GlobalAttentionEveryN <= 1) then
@@ -419,7 +425,7 @@ procedure TaktLayaLayerAttentionParameters(const AConfig: TLayaConfig;
   const ALayerIndex: Integer; out ARoPETheta: Double;
   out AWindowHalfWidth: Integer);
 begin
-  if TaktLayaIsLocalLayer(AConfig, ALayerIndex) then
+  if IsLocalLayer(AConfig, ALayerIndex) then
   begin
     ARoPETheta := AConfig.LocalRoPETheta;
     AWindowHalfWidth := AConfig.SlidingWindow div 2;
@@ -475,16 +481,18 @@ var
 begin
   Hidden := UInt64(AHiddenSize);
   AScorer := Default(TLayaScorerWeights);
-  AScorer.NormWeight := RequireTensorFloat32Shaped(AGGUF, 'cls.norm.weight',
+  AScorer.NormWeight := TaktRequireTensorFloat32Shaped(AGGUF, 'cls.norm.weight',
     Hidden);
-  AScorer.NormBias := RequireTensorFloat32Shaped(AGGUF, 'cls.norm.bias',
+  AScorer.NormBias := TaktRequireTensorFloat32Shaped(AGGUF, 'cls.norm.bias',
     Hidden);
-  AScorer.HiddenWeight := RequireTensorFloat32Shaped(AGGUF, 'cls.weight',
+  AScorer.HiddenWeight := TaktRequireTensorFloat32Shaped(AGGUF, 'cls.weight',
     Hidden, Hidden);
-  AScorer.HiddenBias := RequireTensorFloat32Shaped(AGGUF, 'cls.bias', Hidden);
-  AScorer.OutputWeight := RequireTensorFloat32Shaped(AGGUF, 'cls.output.weight',
+  AScorer.HiddenBias := TaktRequireTensorFloat32Shaped(AGGUF, 'cls.bias',
     Hidden);
-  AScorer.OutputBias := RequireTensorFloat32Shaped(AGGUF, 'cls.output.bias', 1);
+  AScorer.OutputWeight := TaktRequireTensorFloat32Shaped(AGGUF,
+    'cls.output.weight', Hidden);
+  AScorer.OutputBias := TaktRequireTensorFloat32Shaped(AGGUF,
+    'cls.output.bias', 1);
 end;
 
 constructor TLayaCPUWeights.CreateFromGGUF(const AGGUF: TTaktGGUFFile;
@@ -503,13 +511,14 @@ begin
   EncoderIntermediate := UInt64(AConfig.EncoderIntermediateSize);
   DecisionIntermediate := UInt64(AConfig.DecisionIntermediateSize);
 
-  TokenEmbedding := RequireTensorFloat32Shaped(AGGUF, 'token_embd.weight',
+  TokenEmbedding := TaktRequireTensorFloat32Shaped(AGGUF, 'token_embd.weight',
     Hidden, UInt64(AConfig.VocabSize));
-  TokenEmbeddingNorm := RequireTensorFloat32Shaped(AGGUF,
+  TokenEmbeddingNorm := TaktRequireTensorFloat32Shaped(AGGUF,
     'token_embd_norm.weight', Hidden);
-  OutputNorm := RequireTensorFloat32Shaped(AGGUF, 'output_norm.weight', Hidden);
-  TokenTypeEmbedding := RequireTensorFloat32Shaped(AGGUF, 'token_types.weight',
-    Hidden, LAYA_TOKEN_TYPE_COUNT);
+  OutputNorm := TaktRequireTensorFloat32Shaped(AGGUF, 'output_norm.weight',
+    Hidden);
+  TokenTypeEmbedding := TaktRequireTensorFloat32Shaped(AGGUF,
+    'token_types.weight', Hidden, LAYA_TOKEN_TYPE_COUNT);
   TaktLoadLayaScorerWeights(AGGUF, AConfig.HiddenSize, Scorer);
 
   SetLength(EncoderLayers, AConfig.EncoderLayerCount);
@@ -519,22 +528,22 @@ begin
       OptionalInfo) then
     begin
       EncoderLayers[I].HasAttentionNorm := True;
-      EncoderLayers[I].AttentionNormWeight := RequireTensorFloat32Shaped(AGGUF,
-        TaktLayaBlockTensorName(I, 'attn_norm.weight'), Hidden);
+      EncoderLayers[I].AttentionNormWeight := TaktRequireTensorFloat32Shaped(
+        AGGUF, TaktLayaBlockTensorName(I, 'attn_norm.weight'), Hidden);
     end
     else
       EncoderLayers[I].HasAttentionNorm := False;
 
-    EncoderLayers[I].AttentionQKVWeight := RequireTensorFloat32Shaped(AGGUF,
+    EncoderLayers[I].AttentionQKVWeight := TaktRequireTensorFloat32Shaped(AGGUF,
       TaktLayaBlockTensorName(I, 'attn_qkv.weight'), Hidden, 3 * Hidden);
-    EncoderLayers[I].AttentionOutputWeight := RequireTensorFloat32Shaped(AGGUF,
-      TaktLayaBlockTensorName(I, 'attn_output.weight'), Hidden, Hidden);
-    EncoderLayers[I].FFNNormWeight := RequireTensorFloat32Shaped(AGGUF,
+    EncoderLayers[I].AttentionOutputWeight := TaktRequireTensorFloat32Shaped(
+      AGGUF, TaktLayaBlockTensorName(I, 'attn_output.weight'), Hidden, Hidden);
+    EncoderLayers[I].FFNNormWeight := TaktRequireTensorFloat32Shaped(AGGUF,
       TaktLayaBlockTensorName(I, 'ffn_norm.weight'), Hidden);
-    EncoderLayers[I].FFNUpWeight := RequireTensorFloat32Shaped(AGGUF,
+    EncoderLayers[I].FFNUpWeight := TaktRequireTensorFloat32Shaped(AGGUF,
       TaktLayaBlockTensorName(I, 'ffn_up.weight'), Hidden,
       2 * EncoderIntermediate);
-    EncoderLayers[I].FFNDownWeight := RequireTensorFloat32Shaped(AGGUF,
+    EncoderLayers[I].FFNDownWeight := TaktRequireTensorFloat32Shaped(AGGUF,
       TaktLayaBlockTensorName(I, 'ffn_down.weight'), EncoderIntermediate,
       Hidden);
   end;
@@ -543,34 +552,34 @@ begin
   for I := 0 to AConfig.DecisionLayerCount - 1 do
   begin
     GlobalLayer := AConfig.EncoderLayerCount + I;
-    DecisionLayers[I].AttentionNormWeight := RequireTensorFloat32Shaped(AGGUF,
-      TaktLayaBlockTensorName(GlobalLayer, 'attn_norm.weight'), Hidden);
-    DecisionLayers[I].AttentionNormBias := RequireTensorFloat32Shaped(AGGUF,
+    DecisionLayers[I].AttentionNormWeight := TaktRequireTensorFloat32Shaped(
+      AGGUF, TaktLayaBlockTensorName(GlobalLayer, 'attn_norm.weight'), Hidden);
+    DecisionLayers[I].AttentionNormBias := TaktRequireTensorFloat32Shaped(AGGUF,
       TaktLayaBlockTensorName(GlobalLayer, 'attn_norm.bias'), Hidden);
-    DecisionLayers[I].AttentionQKVWeight := RequireTensorFloat32Shaped(AGGUF,
-      TaktLayaBlockTensorName(GlobalLayer, 'attn_qkv.weight'), Hidden,
+    DecisionLayers[I].AttentionQKVWeight := TaktRequireTensorFloat32Shaped(
+      AGGUF, TaktLayaBlockTensorName(GlobalLayer, 'attn_qkv.weight'), Hidden,
       3 * Hidden);
-    DecisionLayers[I].AttentionQKVBias := RequireTensorFloat32Shaped(AGGUF,
+    DecisionLayers[I].AttentionQKVBias := TaktRequireTensorFloat32Shaped(AGGUF,
       TaktLayaBlockTensorName(GlobalLayer, 'attn_qkv.bias'), 3 * Hidden);
-    DecisionLayers[I].AttentionOutputWeight := RequireTensorFloat32Shaped(AGGUF,
-      TaktLayaBlockTensorName(GlobalLayer, 'attn_output.weight'), Hidden,
+    DecisionLayers[I].AttentionOutputWeight := TaktRequireTensorFloat32Shaped(
+      AGGUF, TaktLayaBlockTensorName(GlobalLayer, 'attn_output.weight'), Hidden,
       Hidden);
-    DecisionLayers[I].AttentionOutputBias := RequireTensorFloat32Shaped(AGGUF,
-      TaktLayaBlockTensorName(GlobalLayer, 'attn_output.bias'), Hidden);
-    DecisionLayers[I].FFNNormWeight := RequireTensorFloat32Shaped(AGGUF,
+    DecisionLayers[I].AttentionOutputBias := TaktRequireTensorFloat32Shaped(
+      AGGUF, TaktLayaBlockTensorName(GlobalLayer, 'attn_output.bias'), Hidden);
+    DecisionLayers[I].FFNNormWeight := TaktRequireTensorFloat32Shaped(AGGUF,
       TaktLayaBlockTensorName(GlobalLayer, 'ffn_norm.weight'), Hidden);
-    DecisionLayers[I].FFNNormBias := RequireTensorFloat32Shaped(AGGUF,
+    DecisionLayers[I].FFNNormBias := TaktRequireTensorFloat32Shaped(AGGUF,
       TaktLayaBlockTensorName(GlobalLayer, 'ffn_norm.bias'), Hidden);
-    DecisionLayers[I].FFNUpWeight := RequireTensorFloat32Shaped(AGGUF,
+    DecisionLayers[I].FFNUpWeight := TaktRequireTensorFloat32Shaped(AGGUF,
       TaktLayaBlockTensorName(GlobalLayer, 'ffn_up.weight'), Hidden,
       DecisionIntermediate);
-    DecisionLayers[I].FFNUpBias := RequireTensorFloat32Shaped(AGGUF,
+    DecisionLayers[I].FFNUpBias := TaktRequireTensorFloat32Shaped(AGGUF,
       TaktLayaBlockTensorName(GlobalLayer, 'ffn_up.bias'),
       DecisionIntermediate);
-    DecisionLayers[I].FFNDownWeight := RequireTensorFloat32Shaped(AGGUF,
+    DecisionLayers[I].FFNDownWeight := TaktRequireTensorFloat32Shaped(AGGUF,
       TaktLayaBlockTensorName(GlobalLayer, 'ffn_down.weight'),
       DecisionIntermediate, Hidden);
-    DecisionLayers[I].FFNDownBias := RequireTensorFloat32Shaped(AGGUF,
+    DecisionLayers[I].FFNDownBias := TaktRequireTensorFloat32Shaped(AGGUF,
       TaktLayaBlockTensorName(GlobalLayer, 'ffn_down.bias'), Hidden);
   end;
 

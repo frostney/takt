@@ -29,6 +29,14 @@ type
     FOnlineAttentionPipeline: TTaktMetalPipeline;
     FGeGLUPipeline: TTaktMetalPipeline;
     function CreatePipeline(const AFunctionName: UTF8String): TTaktMetalPipeline;
+    procedure EncodeMPSMatrixMultiplyF16(
+      const ACommandBuffer: TTaktMetalCommandBuffer;
+      const AInputBuffer, AWeightF16Buffer, AOutputBuffer: TTaktMetalBuffer;
+      const ARows, AInnerDimension, AOutputColumns: NativeUInt);
+    procedure EncodeDequantQ8ToF16(
+      const ACommandBuffer: TTaktMetalCommandBuffer;
+      const ASourceQ8Buffer, ADestinationF16Buffer: TTaktMetalBuffer;
+      const AElementCount: UInt32);
   public
     constructor Create;
     destructor Destroy; override;
@@ -61,14 +69,6 @@ type
     procedure DispatchThreads(const AEncoder: TTaktMetalComputeEncoder;
       const ATotalThreads, AThreadsPerGroup: TMTLSize);
 
-    procedure EncodeMPSMatrixMultiplyF16(
-      const ACommandBuffer: TTaktMetalCommandBuffer;
-      const AInputBuffer, AWeightF16Buffer, AOutputBuffer: TTaktMetalBuffer;
-      const ARows, AInnerDimension, AOutputColumns: NativeUInt);
-    procedure EncodeDequantQ8ToF16(
-      const ACommandBuffer: TTaktMetalCommandBuffer;
-      const ASourceQ8Buffer, ADestinationF16Buffer: TTaktMetalBuffer;
-      const AElementCount: UInt32);
     procedure EncodeLinearF16OrQ8(
       const ACommandBuffer: TTaktMetalCommandBuffer;
       const AInputBuffer, AWeightBuffer: TTaktMetalBuffer;
@@ -76,7 +76,6 @@ type
       const AScratchWeightF16Buffer, AOutputBuffer: TTaktMetalBuffer;
       const ARows, AInnerDimension, AOutputColumns: NativeUInt);
 
-    property DequantPipeline: TTaktMetalPipeline read FDequantPipeline;
     property EmbedNormPipeline: TTaktMetalPipeline read FEmbedNormPipeline;
     property LayerNormPipeline: TTaktMetalPipeline read FLayerNormPipeline;
     property BiasResidualReLUPipeline: TTaktMetalPipeline
@@ -116,55 +115,58 @@ const
   MTL_COMMAND_BUFFER_STATUS_COMPLETED = NativeUInt(4);
   MPS_DATA_TYPE_FLOAT16 = UInt32($10000010);
 
-function ObjcGetClass(AName: PAnsiChar): Pointer; cdecl;
+function GetObjectiveCClass(AName: PAnsiChar): Pointer; cdecl;
   external name 'objc_getClass';
-function SelRegisterName(AName: PAnsiChar): Pointer; cdecl;
+function RegisterSelectorName(AName: PAnsiChar): Pointer; cdecl;
   external name 'sel_registerName';
 function MTLCreateSystemDefaultDevice: Pointer; cdecl;
   external name 'MTLCreateSystemDefaultDevice';
 
-function MsgId(ASelf, ASel: Pointer): Pointer; cdecl;
+function SendPointer(ATarget, ASelector: Pointer): Pointer; cdecl;
   external name 'objc_msgSend';
-function MsgNativeUInt(ASelf, ASel: Pointer): NativeUInt; cdecl;
+function SendNativeUInt(ATarget, ASelector: Pointer): NativeUInt; cdecl;
   external name 'objc_msgSend';
-procedure MsgVoid(ASelf, ASel: Pointer); cdecl;
+procedure SendVoid(ATarget, ASelector: Pointer); cdecl;
   external name 'objc_msgSend';
-function MsgIdPtr(ASelf, ASel, AArg: Pointer): Pointer; cdecl;
+function SendPointerArgument(ATarget, ASelector,
+  AArgument: Pointer): Pointer; cdecl;
   external name 'objc_msgSend';
-function MsgIdUIntUInt(ASelf, ASel: Pointer;
-  AArgOne, AArgTwo: NativeUInt): Pointer; cdecl;
+function SendPointerTwoUInts(ATarget, ASelector: Pointer;
+  AFirstValue, ASecondValue: NativeUInt): Pointer; cdecl;
   external name 'objc_msgSend';
-function MsgIdPtrUIntUInt(ASelf, ASel, AArgOne: Pointer;
-  AArgTwo, AArgThree: NativeUInt): Pointer; cdecl;
+function SendPointerArgumentTwoUInts(ATarget, ASelector,
+  AFirstArgument: Pointer; ASecondValue, AThirdValue: NativeUInt): Pointer; cdecl;
   external name 'objc_msgSend';
-function MsgIdPtrPtrPtr(ASelf, ASel, AArgOne, AArgTwo,
-  AArgThree: Pointer): Pointer; cdecl;
+function SendPointerThreeArguments(ATarget, ASelector, AFirstArgument,
+  ASecondArgument, AThirdArgument: Pointer): Pointer; cdecl;
   external name 'objc_msgSend';
-function MsgIdPtrPtr(ASelf, ASel, AArgOne, AArgTwo: Pointer): Pointer; cdecl;
+function SendPointerTwoArguments(ATarget, ASelector, AFirstArgument,
+  ASecondArgument: Pointer): Pointer; cdecl;
   external name 'objc_msgSend';
-function MsgIdPtrUIntPtr(ASelf, ASel, AArgOne: Pointer;
-  AArgTwo: NativeUInt; AArgThree: Pointer): Pointer; cdecl;
+function SendPointerArgumentUIntArgument(ATarget, ASelector,
+  AFirstArgument: Pointer; ASecondValue: NativeUInt;
+  AThirdArgument: Pointer): Pointer; cdecl;
   external name 'objc_msgSend';
-function MsgDescMat(ASelf, ASel: Pointer;
-  ARows, ACols, ARowBytes: NativeUInt; ADataType: UInt32): Pointer; cdecl;
+function SendMatrixDescriptor(ATarget, ASelector: Pointer;
+  ARows, AColumns, ARowBytes: NativeUInt; ADataType: UInt32): Pointer; cdecl;
   external name 'objc_msgSend';
-function MsgMPSMatMulInit(ASelf, ASel, ADevice: Pointer;
+function SendMPSMatrixMultiplyInit(ATarget, ASelector, ADevice: Pointer;
   ATransposeLeft, ATransposeRight: Byte;
-  AResultRows, AResultCols, AInteriorCols: NativeUInt;
+  AResultRows, AResultColumns, AInteriorColumns: NativeUInt;
   AAlpha, ABeta: Double): Pointer; cdecl;
   external name 'objc_msgSend';
-procedure MsgVoidPtr(ASelf, ASel, AArg: Pointer); cdecl;
+procedure SendVoidArgument(ATarget, ASelector, AArgument: Pointer); cdecl;
   external name 'objc_msgSend';
-procedure MsgVoidPtrUIntUInt(ASelf, ASel, AArgOne: Pointer;
-  AArgTwo, AArgThree: NativeUInt); cdecl;
+procedure SendVoidArgumentTwoUInts(ATarget, ASelector, AFirstArgument: Pointer;
+  ASecondValue, AThirdValue: NativeUInt); cdecl;
   external name 'objc_msgSend';
-procedure MsgVoidSizeSize(ASelf, ASel: Pointer;
-  AGrid, AThreads: TMTLSize); cdecl;
+procedure SendVoidTwoSizes(ATarget, ASelector: Pointer;
+  AGridSize, AThreadgroupSize: TMTLSize); cdecl;
   external name 'objc_msgSend';
-procedure MsgVoidPtrPtrPtrPtr(ASelf, ASel, AArgOne, AArgTwo, AArgThree,
-  AArgFour: Pointer); cdecl;
+procedure SendVoidFourArguments(ATarget, ASelector, AFirstArgument,
+  ASecondArgument, AThirdArgument, AFourthArgument: Pointer); cdecl;
   external name 'objc_msgSend';
-function MsgPAnsiChar(ASelf, ASel: Pointer): PAnsiChar; cdecl;
+function SendPAnsiChar(ATarget, ASelector: Pointer): PAnsiChar; cdecl;
   external name 'objc_msgSend';
 
 { Temporarily mask hardware FPU exceptions around Apple Metal/MPS calls while
@@ -180,9 +182,9 @@ function MakeNSString(const AText: UTF8String): Pointer;
 var
   NSStringClass: Pointer;
 begin
-  NSStringClass := ObjcGetClass('NSString');
-  Result := MsgIdPtr(NSStringClass, SelRegisterName('stringWithUTF8String:'),
-    PAnsiChar(AText));
+  NSStringClass := GetObjectiveCClass('NSString');
+  Result := SendPointerArgument(NSStringClass,
+    RegisterSelectorName('stringWithUTF8String:'), PAnsiChar(AText));
 end;
 
 function DescribeNSError(const AError: Pointer): string;
@@ -192,10 +194,12 @@ var
 begin
   if AError = nil then
     Exit('unknown Metal error');
-  DescriptionObject := MsgId(AError, SelRegisterName('localizedDescription'));
+  DescriptionObject := SendPointer(AError,
+    RegisterSelectorName('localizedDescription'));
   if DescriptionObject = nil then
     Exit('unknown Metal error');
-  UTF8Pointer := MsgPAnsiChar(DescriptionObject, SelRegisterName('UTF8String'));
+  UTF8Pointer := SendPAnsiChar(DescriptionObject,
+    RegisterSelectorName('UTF8String'));
   if UTF8Pointer = nil then
     Exit('unknown Metal error');
   Result := string(UTF8Pointer);
@@ -211,7 +215,7 @@ begin
     Device := MTLCreateSystemDefaultDevice;
     Result := Device <> nil;
     if Device <> nil then
-      MsgVoid(Device, SelRegisterName('release'));
+      SendVoid(Device, RegisterSelectorName('release'));
   finally
     SetExceptionMask(SavedMask);
   end;
@@ -221,15 +225,15 @@ function TTaktMetalContext.BeginAutoreleasePool: Pointer;
 var
   PoolClass: Pointer;
 begin
-  PoolClass := ObjcGetClass('NSAutoreleasePool');
-  Result := MsgId(MsgId(PoolClass, SelRegisterName('alloc')),
-    SelRegisterName('init'));
+  PoolClass := GetObjectiveCClass('NSAutoreleasePool');
+  Result := SendPointer(SendPointer(PoolClass, RegisterSelectorName('alloc')),
+    RegisterSelectorName('init'));
 end;
 
 procedure TTaktMetalContext.EndAutoreleasePool(const APool: Pointer);
 begin
   if APool <> nil then
-    MsgVoid(APool, SelRegisterName('release'));
+    SendVoid(APool, RegisterSelectorName('release'));
 end;
 
 function TTaktMetalContext.CreatePipeline(
@@ -240,21 +244,21 @@ var
   ErrorObject: Pointer;
 begin
   NameString := MakeNSString(AFunctionName);
-  FunctionObject := MsgIdPtr(FLibrary, SelRegisterName('newFunctionWithName:'),
-    NameString);
+  FunctionObject := SendPointerArgument(FLibrary,
+    RegisterSelectorName('newFunctionWithName:'), NameString);
   if FunctionObject = nil then
     raise Exception.CreateFmt('Metal shader function "%s" not found',
       [string(AFunctionName)]);
   try
     ErrorObject := nil;
-    Result := MsgIdPtrPtr(FDevice,
-      SelRegisterName('newComputePipelineStateWithFunction:error:'),
+    Result := SendPointerTwoArguments(FDevice,
+      RegisterSelectorName('newComputePipelineStateWithFunction:error:'),
       FunctionObject, @ErrorObject);
     if Result = nil then
       raise Exception.CreateFmt('Metal pipeline "%s" failed: %s',
         [string(AFunctionName), DescribeNSError(ErrorObject)]);
   finally
-    MsgVoid(FunctionObject, SelRegisterName('release'));
+    SendVoid(FunctionObject, RegisterSelectorName('release'));
   end;
 end;
 
@@ -274,14 +278,15 @@ begin
       if FDevice = nil then
         raise Exception.Create('No Metal device available');
 
-      FCommandQueue := MsgId(FDevice, SelRegisterName('newCommandQueue'));
+      FCommandQueue := SendPointer(FDevice,
+        RegisterSelectorName('newCommandQueue'));
       if FCommandQueue = nil then
         raise Exception.Create('Failed to create Metal command queue');
 
       SourceString := MakeNSString(TaktMetalShaderSource);
       ErrorObject := nil;
-      FLibrary := MsgIdPtrPtrPtr(FDevice,
-        SelRegisterName('newLibraryWithSource:options:error:'),
+      FLibrary := SendPointerThreeArguments(FDevice,
+        RegisterSelectorName('newLibraryWithSource:options:error:'),
         SourceString, nil, @ErrorObject);
       if FLibrary = nil then
         raise Exception.Create('Metal shader compilation failed: ' +
@@ -329,8 +334,8 @@ begin
     ActualLength := AByteLength;
   SavedMask := EnterMetalFPUMask;
   try
-    Result := MsgIdUIntUInt(FDevice,
-      SelRegisterName('newBufferWithLength:options:'),
+    Result := SendPointerTwoUInts(FDevice,
+      RegisterSelectorName('newBufferWithLength:options:'),
       ActualLength, MTL_RESOURCE_STORAGE_MODE_SHARED);
   finally
     SetExceptionMask(SavedMask);
@@ -349,8 +354,8 @@ begin
     Exit(CreateBuffer(16));
   SavedMask := EnterMetalFPUMask;
   try
-    Result := MsgIdPtrUIntUInt(FDevice,
-      SelRegisterName('newBufferWithBytes:length:options:'),
+    Result := SendPointerArgumentTwoUInts(FDevice,
+      RegisterSelectorName('newBufferWithBytes:length:options:'),
       AData, AByteLength, MTL_RESOURCE_STORAGE_MODE_SHARED);
   finally
     SetExceptionMask(SavedMask);
@@ -363,18 +368,18 @@ end;
 function TTaktMetalContext.BufferContents(
   const ABuffer: TTaktMetalBuffer): Pointer;
 begin
-  Result := MsgId(ABuffer, SelRegisterName('contents'));
+  Result := SendPointer(ABuffer, RegisterSelectorName('contents'));
 end;
 
 procedure TTaktMetalContext.ReleaseObject(const AObject: Pointer);
 begin
   if AObject <> nil then
-    MsgVoid(AObject, SelRegisterName('release'));
+    SendVoid(AObject, RegisterSelectorName('release'));
 end;
 
 function TTaktMetalContext.BeginCommandBuffer: TTaktMetalCommandBuffer;
 begin
-  Result := MsgId(FCommandQueue, SelRegisterName('commandBuffer'));
+  Result := SendPointer(FCommandQueue, RegisterSelectorName('commandBuffer'));
   if Result = nil then
     raise Exception.Create('Failed to allocate Metal command buffer');
 end;
@@ -388,12 +393,13 @@ var
 begin
   SavedMask := EnterMetalFPUMask;
   try
-    MsgVoid(ACommandBuffer, SelRegisterName('commit'));
-    MsgVoid(ACommandBuffer, SelRegisterName('waitUntilCompleted'));
-    BufferStatus := MsgNativeUInt(ACommandBuffer, SelRegisterName('status'));
+    SendVoid(ACommandBuffer, RegisterSelectorName('commit'));
+    SendVoid(ACommandBuffer, RegisterSelectorName('waitUntilCompleted'));
+    BufferStatus := SendNativeUInt(ACommandBuffer,
+      RegisterSelectorName('status'));
     if BufferStatus <> MTL_COMMAND_BUFFER_STATUS_COMPLETED then
     begin
-      ErrorObject := MsgId(ACommandBuffer, SelRegisterName('error'));
+      ErrorObject := SendPointer(ACommandBuffer, RegisterSelectorName('error'));
       raise Exception.CreateFmt(
         'Metal command buffer execution failed (status=%d): %s',
         [BufferStatus, DescribeNSError(ErrorObject)]);
@@ -406,7 +412,8 @@ end;
 function TTaktMetalContext.BeginComputeEncoder(
   const ACommandBuffer: TTaktMetalCommandBuffer): TTaktMetalComputeEncoder;
 begin
-  Result := MsgId(ACommandBuffer, SelRegisterName('computeCommandEncoder'));
+  Result := SendPointer(ACommandBuffer,
+    RegisterSelectorName('computeCommandEncoder'));
   if Result = nil then
     raise Exception.Create('Failed to create Metal compute command encoder');
 end;
@@ -414,21 +421,23 @@ end;
 procedure TTaktMetalContext.EndComputeEncoder(
   const AEncoder: TTaktMetalComputeEncoder);
 begin
-  MsgVoid(AEncoder, SelRegisterName('endEncoding'));
+  SendVoid(AEncoder, RegisterSelectorName('endEncoding'));
 end;
 
 procedure TTaktMetalContext.SetComputePipeline(
   const AEncoder: TTaktMetalComputeEncoder;
   const APipeline: TTaktMetalPipeline);
 begin
-  MsgVoidPtr(AEncoder, SelRegisterName('setComputePipelineState:'), APipeline);
+  SendVoidArgument(AEncoder, RegisterSelectorName('setComputePipelineState:'),
+    APipeline);
 end;
 
 procedure TTaktMetalContext.SetComputeBuffer(
   const AEncoder: TTaktMetalComputeEncoder; const ABuffer: TTaktMetalBuffer;
   const AOffset, AIndex: NativeUInt);
 begin
-  MsgVoidPtrUIntUInt(AEncoder, SelRegisterName('setBuffer:offset:atIndex:'),
+  SendVoidArgumentTwoUInts(AEncoder,
+    RegisterSelectorName('setBuffer:offset:atIndex:'),
     ABuffer, AOffset, AIndex);
 end;
 
@@ -436,7 +445,8 @@ procedure TTaktMetalContext.SetComputeBytes(
   const AEncoder: TTaktMetalComputeEncoder; const ABytes: Pointer;
   const ALength, AIndex: NativeUInt);
 begin
-  MsgVoidPtrUIntUInt(AEncoder, SelRegisterName('setBytes:length:atIndex:'),
+  SendVoidArgumentTwoUInts(AEncoder,
+    RegisterSelectorName('setBytes:length:atIndex:'),
     ABytes, ALength, AIndex);
 end;
 
@@ -444,8 +454,8 @@ procedure TTaktMetalContext.DispatchThreadgroups(
   const AEncoder: TTaktMetalComputeEncoder;
   const AGridGroups, AThreadsPerGroup: TMTLSize);
 begin
-  MsgVoidSizeSize(AEncoder,
-    SelRegisterName('dispatchThreadgroups:threadsPerThreadgroup:'),
+  SendVoidTwoSizes(AEncoder,
+    RegisterSelectorName('dispatchThreadgroups:threadsPerThreadgroup:'),
     AGridGroups, AThreadsPerGroup);
 end;
 
@@ -453,8 +463,8 @@ procedure TTaktMetalContext.DispatchThreads(
   const AEncoder: TTaktMetalComputeEncoder;
   const ATotalThreads, AThreadsPerGroup: TMTLSize);
 begin
-  MsgVoidSizeSize(AEncoder,
-    SelRegisterName('dispatchThreads:threadsPerThreadgroup:'),
+  SendVoidTwoSizes(AEncoder,
+    RegisterSelectorName('dispatchThreads:threadsPerThreadgroup:'),
     ATotalThreads, AThreadsPerGroup);
 end;
 
@@ -479,41 +489,46 @@ begin
   MatrixC := nil;
   Kernel := nil;
   try
-    DescriptorClass := ObjcGetClass('MPSMatrixDescriptor');
-    MatrixClass := ObjcGetClass('MPSMatrix');
-    MultiplyClass := ObjcGetClass('MPSMatrixMultiplication');
-    DescriptorSelector := SelRegisterName(
+    DescriptorClass := GetObjectiveCClass('MPSMatrixDescriptor');
+    MatrixClass := GetObjectiveCClass('MPSMatrix');
+    MultiplyClass := GetObjectiveCClass('MPSMatrixMultiplication');
+    DescriptorSelector := RegisterSelectorName(
       'matrixDescriptorWithRows:columns:rowBytes:dataType:');
-    InitMatrixSelector := SelRegisterName('initWithBuffer:offset:descriptor:');
+    InitMatrixSelector := RegisterSelectorName(
+      'initWithBuffer:offset:descriptor:');
 
-    DescriptorA := MsgDescMat(DescriptorClass, DescriptorSelector, ARows,
-      AInnerDimension, AInnerDimension * 2, MPS_DATA_TYPE_FLOAT16);
-    DescriptorB := MsgDescMat(DescriptorClass, DescriptorSelector,
+    DescriptorA := SendMatrixDescriptor(DescriptorClass, DescriptorSelector,
+      ARows, AInnerDimension, AInnerDimension * 2, MPS_DATA_TYPE_FLOAT16);
+    DescriptorB := SendMatrixDescriptor(DescriptorClass, DescriptorSelector,
       AOutputColumns, AInnerDimension, AInnerDimension * 2,
       MPS_DATA_TYPE_FLOAT16);
-    DescriptorC := MsgDescMat(DescriptorClass, DescriptorSelector, ARows,
-      AOutputColumns, AOutputColumns * 2, MPS_DATA_TYPE_FLOAT16);
+    DescriptorC := SendMatrixDescriptor(DescriptorClass, DescriptorSelector,
+      ARows, AOutputColumns, AOutputColumns * 2, MPS_DATA_TYPE_FLOAT16);
     if (DescriptorA = nil) or (DescriptorB = nil) or (DescriptorC = nil) then
       raise Exception.Create('Failed to allocate MPSMatrixDescriptor');
 
-    MatrixA := MsgIdPtrUIntPtr(MsgId(MatrixClass, SelRegisterName('alloc')),
+    MatrixA := SendPointerArgumentUIntArgument(
+      SendPointer(MatrixClass, RegisterSelectorName('alloc')),
       InitMatrixSelector, AInputBuffer, 0, DescriptorA);
-    MatrixB := MsgIdPtrUIntPtr(MsgId(MatrixClass, SelRegisterName('alloc')),
+    MatrixB := SendPointerArgumentUIntArgument(
+      SendPointer(MatrixClass, RegisterSelectorName('alloc')),
       InitMatrixSelector, AWeightF16Buffer, 0, DescriptorB);
-    MatrixC := MsgIdPtrUIntPtr(MsgId(MatrixClass, SelRegisterName('alloc')),
+    MatrixC := SendPointerArgumentUIntArgument(
+      SendPointer(MatrixClass, RegisterSelectorName('alloc')),
       InitMatrixSelector, AOutputBuffer, 0, DescriptorC);
     if (MatrixA = nil) or (MatrixB = nil) or (MatrixC = nil) then
       raise Exception.Create('Failed to allocate MPSMatrix');
 
-    Kernel := MsgMPSMatMulInit(MsgId(MultiplyClass, SelRegisterName('alloc')),
-      SelRegisterName('initWithDevice:transposeLeft:transposeRight:' +
+    Kernel := SendMPSMatrixMultiplyInit(
+      SendPointer(MultiplyClass, RegisterSelectorName('alloc')),
+      RegisterSelectorName('initWithDevice:transposeLeft:transposeRight:' +
         'resultRows:resultColumns:interiorColumns:alpha:beta:'),
       FDevice, 0, 1, ARows, AOutputColumns, AInnerDimension, 1.0, 0.0);
     if Kernel = nil then
       raise Exception.Create('Failed to initialize MPSMatrixMultiplication');
 
-    MsgVoidPtrPtrPtrPtr(Kernel,
-      SelRegisterName('encodeToCommandBuffer:leftMatrix:rightMatrix:' +
+    SendVoidFourArguments(Kernel,
+      RegisterSelectorName('encodeToCommandBuffer:leftMatrix:rightMatrix:' +
         'resultMatrix:'),
       ACommandBuffer, MatrixA, MatrixB, MatrixC);
   finally
