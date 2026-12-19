@@ -15,6 +15,19 @@ lwpt build
 lwpt test
 ```
 
+## C ABI shared library (`libtakt`)
+
+Build the C ABI dynamic library (`build/libtakt.dylib` with `@rpath/libtakt.dylib` install name on macOS; `build/libtakt.so` on Linux, compiled with `-Cg` for `takt` units — note that prebuilt non-PIC FPC RTL objects on Linux may emit `DT_TEXTREL` unless linked against a `-Cg`-built RTL) matching [include/takt.h](../include/takt.h) and verify it through FFI:
+
+```sh
+lwpt run build-lib
+lwpt run test-ffi
+# Release build (-O3 -dPRODUCTION):
+lwpt run build-lib-release
+# Optional Bun FFI smoke test (pass --model to also test live Laya weights):
+bun run tests/ffi-smoke.ts --model "${XDG_CACHE_HOME:-$HOME/.cache}/takt/Laya-Q8_0.gguf"
+```
+
 ## CLI usage
 
 Fetch the verified `Laya-Q8_0.gguf` checkpoint (SHA-256 checked before saving to `${XDG_CACHE_HOME:-~/.cache}/takt/`):

@@ -4,6 +4,8 @@ All build, test, format, and codebase-health commands run through `lwpt` against
 
 - `lwpt build` — builds declared executables under `build/` (pass `--mode release` for production flags).
 - `lwpt test` — discovers and runs co-located `*.Test.pas` suites.
+- `lwpt run build-lib` / `lwpt run build-lib-release` — builds the C ABI shared library (`build/libtakt.dylib` or `build/libtakt.so`) on FPC `3.3.1`.
+- `lwpt run test-ffi` — runs the portable `ctypes` FFI smoke test (including multi-threaded FP safety) against the built shared library.
 - `lwpt format` / `lwpt format --check` — canonical Pascal formatter.
 - `lwpt health` — per-file and per-routine cyclomatic/cognitive complexity ceilings (configured under `[health]` in `lwpt.toml`).
 - `lwpt duplication` — token clone ceiling (`[duplication]` in `lwpt.toml`).

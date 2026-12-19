@@ -11,7 +11,11 @@
 {$ELSE}
   {$overflowchecks on}
   {$rangechecks on}
-  {$S+}
+  {$IFDEF TAKT_SHARED_LIBRARY}
+    {$S-}
+  {$ELSE}
+    {$S+}
+  {$ENDIF}
   {$OBJECTCHECKS ON}
   {$C+}
 {$ENDIF}

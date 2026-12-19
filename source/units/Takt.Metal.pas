@@ -93,9 +93,12 @@ function TaktMTLSizeMake(const AWidth: NativeUInt;
 implementation
 
 uses
+  {$IFNDEF CPUAARCH64}
   Math,
+  {$ENDIF}
   SysUtils,
 
+  Takt.FPU,
   Takt.Metal.Shaders;
 
 function TaktMTLSizeMake(const AWidth, AHeight, ADepth: NativeUInt): TMTLSize;
@@ -169,14 +172,37 @@ procedure SendVoidFourArguments(ATarget, ASelector, AFirstArgument,
 function SendPAnsiChar(ATarget, ASelector: Pointer): PAnsiChar; cdecl;
   external name 'objc_msgSend';
 
-{ Temporarily mask hardware FPU exceptions around Apple Metal/MPS calls while
-  leaving the embedding host's floating-point environment untouched. }
-function EnterMetalFPUMask: TFPUExceptionMask; inline;
+{ Temporarily mask hardware FPU exception traps around Apple Metal/MPS calls
+  while leaving the embedding host's floating-point control register untouched. }
+{$IFDEF CPUAARCH64}
+type
+  TMetalFPUState = TTaktFPUState;
+
+function EnterMetalFPUMask: TMetalFPUState; inline;
+begin
+  Result := TaktEnterMaskedFPU;
+end;
+
+procedure LeaveMetalFPUMask(const ASavedState: TMetalFPUState); inline;
+begin
+  TaktRestoreHardwareFPUState(ASavedState);
+end;
+{$ELSE}
+type
+  TMetalFPUState = TFPUExceptionMask;
+
+function EnterMetalFPUMask: TMetalFPUState; inline;
 begin
   Result := GetExceptionMask;
   SetExceptionMask([exInvalidOp, exDenormalized, exZeroDivide, exOverflow,
     exUnderflow, exPrecision]);
 end;
+
+procedure LeaveMetalFPUMask(const ASavedState: TMetalFPUState); inline;
+begin
+  SetExceptionMask(ASavedState);
+end;
+{$ENDIF}
 
 function MakeNSString(const AText: UTF8String): Pointer;
 var
@@ -207,17 +233,17 @@ end;
 
 class function TTaktMetalContext.IsAvailable: Boolean;
 var
-  SavedMask: TFPUExceptionMask;
+  SavedFPUState: TMetalFPUState;
   Device: Pointer;
 begin
-  SavedMask := EnterMetalFPUMask;
+  SavedFPUState := EnterMetalFPUMask;
   try
     Device := MTLCreateSystemDefaultDevice;
     Result := Device <> nil;
     if Device <> nil then
       SendVoid(Device, RegisterSelectorName('release'));
   finally
-    SetExceptionMask(SavedMask);
+    LeaveMetalFPUMask(SavedFPUState);
   end;
 end;
 
@@ -264,13 +290,13 @@ end;
 
 constructor TTaktMetalContext.Create;
 var
-  SavedMask: TFPUExceptionMask;
+  SavedFPUState: TMetalFPUState;
   Pool: Pointer;
   SourceString: Pointer;
   ErrorObject: Pointer;
 begin
   inherited Create;
-  SavedMask := EnterMetalFPUMask;
+  SavedFPUState := EnterMetalFPUMask;
   try
     Pool := BeginAutoreleasePool;
     try
@@ -303,7 +329,7 @@ begin
       EndAutoreleasePool(Pool);
     end;
   finally
-    SetExceptionMask(SavedMask);
+    LeaveMetalFPUMask(SavedFPUState);
   end;
 end;
 
@@ -325,20 +351,20 @@ end;
 function TTaktMetalContext.CreateBuffer(
   const AByteLength: NativeUInt): TTaktMetalBuffer;
 var
-  SavedMask: TFPUExceptionMask;
+  SavedFPUState: TMetalFPUState;
   ActualLength: NativeUInt;
 begin
   if AByteLength = 0 then
     ActualLength := 16
   else
     ActualLength := AByteLength;
-  SavedMask := EnterMetalFPUMask;
+  SavedFPUState := EnterMetalFPUMask;
   try
     Result := SendPointerTwoUInts(FDevice,
       RegisterSelectorName('newBufferWithLength:options:'),
       ActualLength, MTL_RESOURCE_STORAGE_MODE_SHARED);
   finally
-    SetExceptionMask(SavedMask);
+    LeaveMetalFPUMask(SavedFPUState);
   end;
   if Result = nil then
     raise Exception.CreateFmt('Failed to allocate Metal buffer (%d bytes)',
@@ -348,17 +374,17 @@ end;
 function TTaktMetalContext.CreateBufferWithBytes(const AData: Pointer;
   const AByteLength: NativeUInt): TTaktMetalBuffer;
 var
-  SavedMask: TFPUExceptionMask;
+  SavedFPUState: TMetalFPUState;
 begin
   if (AData = nil) or (AByteLength = 0) then
     Exit(CreateBuffer(16));
-  SavedMask := EnterMetalFPUMask;
+  SavedFPUState := EnterMetalFPUMask;
   try
     Result := SendPointerArgumentTwoUInts(FDevice,
       RegisterSelectorName('newBufferWithBytes:length:options:'),
       AData, AByteLength, MTL_RESOURCE_STORAGE_MODE_SHARED);
   finally
-    SetExceptionMask(SavedMask);
+    LeaveMetalFPUMask(SavedFPUState);
   end;
   if Result = nil then
     raise Exception.CreateFmt('Failed to upload Metal buffer (%d bytes)',
@@ -387,11 +413,11 @@ end;
 procedure TTaktMetalContext.CommitAndWait(
   const ACommandBuffer: TTaktMetalCommandBuffer);
 var
-  SavedMask: TFPUExceptionMask;
+  SavedFPUState: TMetalFPUState;
   BufferStatus: NativeUInt;
   ErrorObject: Pointer;
 begin
-  SavedMask := EnterMetalFPUMask;
+  SavedFPUState := EnterMetalFPUMask;
   try
     SendVoid(ACommandBuffer, RegisterSelectorName('commit'));
     SendVoid(ACommandBuffer, RegisterSelectorName('waitUntilCompleted'));
@@ -405,7 +431,7 @@ begin
         [BufferStatus, DescribeNSError(ErrorObject)]);
     end;
   finally
-    SetExceptionMask(SavedMask);
+    LeaveMetalFPUMask(SavedFPUState);
   end;
 end;
 
@@ -473,7 +499,7 @@ procedure TTaktMetalContext.EncodeMPSMatrixMultiplyF16(
   const AInputBuffer, AWeightF16Buffer, AOutputBuffer: TTaktMetalBuffer;
   const ARows, AInnerDimension, AOutputColumns: NativeUInt);
 var
-  SavedMask: TFPUExceptionMask;
+  SavedFPUState: TMetalFPUState;
   DescriptorClass: Pointer;
   MatrixClass: Pointer;
   MultiplyClass: Pointer;
@@ -483,7 +509,7 @@ var
   MatrixA, MatrixB, MatrixC: Pointer;
   Kernel: Pointer;
 begin
-  SavedMask := EnterMetalFPUMask;
+  SavedFPUState := EnterMetalFPUMask;
   MatrixA := nil;
   MatrixB := nil;
   MatrixC := nil;
@@ -536,7 +562,7 @@ begin
     ReleaseObject(MatrixC);
     ReleaseObject(MatrixB);
     ReleaseObject(MatrixA);
-    SetExceptionMask(SavedMask);
+    LeaveMetalFPUMask(SavedFPUState);
   end;
 end;
 

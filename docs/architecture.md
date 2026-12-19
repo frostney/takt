@@ -13,7 +13,7 @@
 - **`Takt.Metal` & `Takt.Metal.Shaders`** — Objective-C runtime (`objc_msgSend`) bindings for `Metal` and `MetalPerformanceShaders` (`MPSMatrixMultiplication`) plus embedded MSL compute kernels (LayerNorm, GeGLU, RoPE, online-softmax attention with local sliding window, `Q8_0 -> FP16` per-layer scratch dequantization, residual/bias/ReLU).
 - **`Takt.Laya.Metal` & `Takt.Laya`** — specialised `Laya` (`ModernBERT` encoder + 2-layer `DecisionHead` + FP32 CPU `scorer` + temperature calibration) GPU runtime (`A+` scratch dequantization) and unified `ITaktModel` / `IDecisionEngine` implementation (`tlbAuto`, `tlbMetal`, `tlbCPU`).
 - **`source/apps/takt.pas`** — CLI (`info`, `decide`, `bench`, `verify`, `fetch`).
-- **`source/apps/libtakt.pas` + `include/takt.h`** — C ABI dynamic library (`libtakt.dylib`) exposing opaque handles and JSON request/response.
+- **`source/units/Takt.CABI.pas` + `source/apps/libtakt.pas` + `include/takt.h`** — C ABI dynamic library (`libtakt.dylib` on macOS with `@rpath/libtakt.dylib` install name, `libtakt.so` on Linux) exposing opaque handles, thread-local `takt_last_error()`, and UTF-8 JSON request/response (`Decide` + `DecideBatch`).
 - **`packages/goccia/`** — optional `lwpt` subpackage providing a host-injected, budget-capped `GocciaScript` adapter.
 
 ## Ownership & concurrency
