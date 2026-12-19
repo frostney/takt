@@ -4,10 +4,10 @@ build/
 
 # LWPT ephemeral workspace state (committed modules/archives stay tracked
 # for zero-install builds).
-.lwpt/tmp/
-.lwpt/sessions/
-.lwpt/workers/
-.lwpt/install.lock
+**/.lwpt/tmp/
+**/.lwpt/sessions/
+**/.lwpt/workers/
+**/.lwpt/install.lock
 
 # Defensive FPC artefacts.
 *.o

@@ -118,6 +118,7 @@ function TaktCreateScoreQuestion(const AId, AInstructions: UTF8String;
 function TaktCreateNoulQuestion(const AId, AInstructions: UTF8String;
   const AFalseDescription: UTF8String = '';
   const ATrueDescription: UTF8String = ''): TTaktQuestion;
+procedure TaktNormalizeScoreOptions(var AOptions: TTaktOptionArray);
 
 function TaktValidateQuestion(const AQuestion: TTaktQuestion;
   out AErrorMessage: UTF8String): Boolean;
@@ -240,6 +241,18 @@ begin
     Result.Options[1].Description := DEFAULT_NOUL_TRUE
   else
     Result.Options[1].Description := ATrueDescription;
+end;
+
+procedure TaktNormalizeScoreOptions(var AOptions: TTaktOptionArray);
+var
+  I: Integer;
+begin
+  for I := 0 to High(AOptions) do
+    if AOptions[I].Description = '' then
+    begin
+      AOptions[I].Description := AOptions[I].Key;
+      AOptions[I].Key := UTF8String(IntToStr(I));
+    end;
 end;
 
 function TaktValidateQuestion(const AQuestion: TTaktQuestion;

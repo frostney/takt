@@ -4,7 +4,7 @@
 
 ## Hard constraints
 
-- **Toolchain:** FPC `3.3.1` (pinned in `lwpt.toml`) and `lwpt`. Every unit includes `{$I Takt.Shared.inc}`.
+- **Toolchain:** FPC `3.3.1` (pinned in `lwpt.toml`) and `lwpt`. Every unit includes `{$I Takt.Shared.inc}`, except `GocciaScript` bridge units under `packages/goccia/` (`Takt.Goccia.pas`, `Takt.Goccia.Marshaling.pas`), which compile in `{$mode delphiunicode}` to match `Goccia.Embed`/`Goccia.Core`/`Goccia.VM`.
 - **Clean-room MIT:** never copy or translate GPL/copyleft code into this repository.
 - **No `objcclass` declarations** in macOS Metal/MPS bindings — call Apple frameworks through `objc_msgSend` (matching `lantaarn`) so modern macOS links cleanly without `-ld_classic`.
 - **Zero-network core library:** units under `source/units/` must never open sockets or download model weights; network fetch belongs only in `source/apps/takt.pas`.

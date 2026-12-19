@@ -28,6 +28,17 @@ lwpt run build-lib-release
 bun run tests/ffi-smoke.ts --model "${XDG_CACHE_HOME:-$HOME/.cache}/takt/Laya-Q8_0.gguf"
 ```
 
+## Optional GocciaScript adapter (`packages/goccia/`)
+
+Core `takt` has zero third-party runtime dependencies. Hosts embedding `GocciaScript` can attach a host-injected, budget-capped `IDecisionEngine` via [packages/goccia/README.md](../packages/goccia/README.md):
+
+```sh
+# Standalone budget enforcement unit suite (also run by root `lwpt test` in CI):
+lwpt test packages/goccia/source/units/Takt.Goccia.Budget.Test.pas
+# Live GocciaScript integration smoke test (dev + prod, host:takt module + frozen global + GCStress):
+bash packages/goccia/scripts/test-goccia.sh --goccia-dir /path/to/GocciaScript
+```
+
 ## CLI usage
 
 Fetch the verified `Laya-Q8_0.gguf` checkpoint (SHA-256 checked before saving to `${XDG_CACHE_HOME:-~/.cache}/takt/`):
@@ -65,11 +76,14 @@ python3 tests/parity-llama-server.py \
 
 ## Verification gates
 
+See [docs/tooling.md](tooling.md) for the authoritative gate list (root + `packages/goccia`):
+
 ```sh
 lwpt format --check
 lwpt health
 lwpt duplication
 lwpt agents --check
+(cd packages/goccia && lwpt format --check && lwpt health && lwpt duplication)
 ```
 
 ## Pre-commit hooks

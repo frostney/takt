@@ -1,0 +1,19 @@
+# takt-goccia — optional GocciaScript host-capability adapter for takt.
+#
+# Exposes a host-injected IDecisionEngine with explicit per-script call and
+# payload budgets to GocciaScript hosts, while keeping core takt's root
+# manifest free of third-party runtime dependencies.
+
+[package]
+name = "takt-goccia"
+version = "0.1.0"
+units = ["source/units", "tests"]
+
+[health]
+max-file-cyclomatic = 120
+max-file-cognitive = 150
+max-routine-cyclomatic = 30
+max-routine-cognitive = 40
+
+[duplication]
+maximum-percent = 3
