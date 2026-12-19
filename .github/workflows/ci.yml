@@ -79,6 +79,7 @@ jobs:
           lwpt agents --check
           lwpt health
           lwpt duplication
+          (cd packages/goccia && lwpt format --check && lwpt health && lwpt duplication)
 
       - name: Build and test
         run: |
@@ -89,3 +90,4 @@ jobs:
           lwpt run test-ffi
           lwpt run build-lib-release
           lwpt run test-ffi
+          lwpt run test-goccia-budget

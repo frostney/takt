@@ -28,6 +28,17 @@ lwpt run build-lib-release
 bun run tests/ffi-smoke.ts --model "${XDG_CACHE_HOME:-$HOME/.cache}/takt/Laya-Q8_0.gguf"
 ```
 
+## Optional GocciaScript adapter (`packages/goccia/`)
+
+Core `takt` has zero third-party runtime dependencies. Hosts embedding `GocciaScript` can attach a host-injected, budget-capped `IDecisionEngine` via [packages/goccia/README.md](../packages/goccia/README.md):
+
+```sh
+# Standalone budget enforcement unit suite (no GocciaScript checkout required):
+lwpt run test-goccia-budget
+# Live GocciaScript integration smoke test (native host:takt module + frozen global):
+bash packages/goccia/scripts/test-goccia.sh --goccia-dir /path/to/GocciaScript
+```
+
 ## CLI usage
 
 Fetch the verified `Laya-Q8_0.gguf` checkpoint (SHA-256 checked before saving to `${XDG_CACHE_HOME:-~/.cache}/takt/`):
