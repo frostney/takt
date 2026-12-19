@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import sys
 import threading
@@ -71,22 +72,52 @@ def take_string(lib: ctypes.CDLL, raw_ptr: int) -> str:
 
 
 def verify_threaded_fp_safety(lib: ctypes.CDLL, model: int, payload: bytes) -> None:
-    """Verify foreign host threads do not get FP traps enabled by libtakt."""
+    """Verify foreign host threads keep both FP trap mask and rounding mode."""
     errors = []
+    libm = ctypes.CDLL(None)
+    if not hasattr(libm, "fesetround") and sys.platform.startswith("linux"):
+        libm = ctypes.CDLL("libm.so.6")
+    fe_towardzero = None
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        fe_towardzero = 0x00C00000
+    elif sys.platform.startswith("linux") and platform.machine() == "x86_64":
+        fe_towardzero = 0x0C00
+    if fe_towardzero is not None:
+        libm.fesetround.argtypes = [ctypes.c_int]
+        libm.fesetround.restype = ctypes.c_int
+        libm.fegetround.argtypes = []
+        libm.fegetround.restype = ctypes.c_int
 
     def worker() -> None:
+        orig_round = None
         try:
+            if fe_towardzero is not None:
+                orig_round = libm.fegetround()
+                check(libm.fesetround(fe_towardzero) == 0, "fesetround(FE_TOWARDZERO) failed")
+                check(libm.fegetround() == fe_towardzero, "fegetround did not stick")
+
             eng = lib.takt_engine_create(model)
             check(bool(eng), f"worker engine create failed: {lib.takt_last_error().decode()}")
             res = json.loads(take_string(lib, lib.takt_engine_decide_json(eng, payload)))
             check(res["ok"] is True, f"worker decide failed: {res}")
             lib.takt_engine_free(eng)
+
+            if fe_towardzero is not None:
+                after_round = libm.fegetround()
+                check(
+                    after_round == fe_towardzero,
+                    f"rounding mode clobbered: expected {fe_towardzero:#x}, got {after_round:#x}",
+                )
+
             # Trigger IEEE-754 invalid op (inf - inf -> NaN) on the host thread;
-            # if FPC HookThread/SysInitFPU enabled FPCR traps, this kills the process.
+            # if FPC HookThread/SysInitFPU enabled FPCR/MXCSR traps, this kills the process.
             nan_val = float("inf") - float("inf")
             check(math.isnan(nan_val), "expected NaN from inf - inf")
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
+        finally:
+            if orig_round is not None:
+                libm.fesetround(orig_round)
 
     threads = [threading.Thread(target=worker) for _ in range(4)]
     for t in threads:

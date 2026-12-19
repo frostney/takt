@@ -1,6 +1,7 @@
 unit Takt.CABI;
 
 {$I Takt.Shared.inc}
+{$S-}
 
 interface
 

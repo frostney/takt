@@ -229,11 +229,14 @@ end;
 {$IFDEF UNIX}
 type
   TForeignThreadResult = record
+    OriginalState: TTaktFPUState;
     ExpectedState: TTaktFPUState;
     ObservedState: TTaktFPUState;
   end;
   PForeignThreadResult = ^TForeignThreadResult;
 
+{$PUSH}
+{$S-}
 function ForeignPThreadEntry(AArg: Pointer): Pointer; cdecl;
 var
   Output: PForeignThreadResult;
@@ -243,6 +246,7 @@ var
 begin
   Output := PForeignThreadResult(AArg);
   OriginalState := TaktReadHardwareFPUState;
+  Output^.OriginalState := OriginalState;
   {$IFDEF CPUAARCH64}
   // Set non-default rounding mode (bits 22-23) + flush-to-zero (bit 24) with
   // trap bits masked, matching a foreign host thread.
@@ -268,6 +272,7 @@ begin
   TaktRestoreHardwareFPUState(OriginalState);
   Result := nil;
 end;
+{$POP}
 {$ENDIF}
 
 procedure TCABISuite.TestHardwareFPUStatePreservedOnForeignThread;
@@ -299,6 +304,10 @@ begin
     @ThreadResult);
   Expect<Integer>(CreateStatus).ToBe(0);
   Expect<Integer>(pthread_join(ThreadHandle, nil)).ToBe(0);
+  {$IF defined(CPUAARCH64) or defined(CPUX86_64)}
+  Expect<Boolean>(ThreadResult.ExpectedState <> ThreadResult.OriginalState)
+    .ToBe(True);
+  {$ENDIF}
   Expect<Boolean>(ThreadResult.ObservedState = ThreadResult.ExpectedState)
     .ToBe(True);
   {$ENDIF}

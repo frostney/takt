@@ -1,6 +1,7 @@
 unit Takt.FPU;
 
 {$I Takt.Shared.inc}
+{$S-}
 
 interface
 
