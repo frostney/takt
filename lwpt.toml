@@ -25,6 +25,18 @@ testing = { source = "frostney/lwpt", version = "^0.10.0", include = ["packages/
 [build]
 takt = { source = "source/apps/takt.pas", output = "build/takt" }
 
+[build-lib]
+command = "bash"
+args = ["scripts/build-lib.sh", "dev"]
+
+[build-lib-release]
+command = "bash"
+args = ["scripts/build-lib.sh", "release"]
+
+[test-ffi]
+command = "python3"
+args = ["tests/ffi-smoke.py"]
+
 [health]
 max-file-cyclomatic = 120
 max-file-cognitive = 150
