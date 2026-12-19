@@ -366,7 +366,7 @@ procedure TGocciaBudgetSuite.TestBatchPolicyAtomicValidationAndRaiseBridge;
 var
   Model: ITaktModel;
   NeverCalled: TNeverCalledStubEngine;
-  NeverCalledRef: IDecisionEngine;
+  NeverCalledEngine: IDecisionEngine;
   Limits: TTaktGocciaLimits;
   Budget: ITaktGocciaBudgetedEngine;
   Items: TTaktBatchItemArray;
@@ -381,10 +381,10 @@ begin
   // Test AllowBatch=False with Default MaxBatchItems=16 against a never-called
   // stub so MaxBatchItems=0 cannot mask the AllowBatch check.
   NeverCalled := TNeverCalledStubEngine.Create;
-  NeverCalledRef := NeverCalled;
+  NeverCalledEngine := NeverCalled;
   Limits := TTaktGocciaLimits.Default;
   Limits.AllowBatch := False;
-  Budget := TTaktGocciaBudgetedEngine.Create(NeverCalledRef, Limits);
+  Budget := TTaktGocciaBudgetedEngine.Create(NeverCalledEngine, Limits);
 
   SetLength(Items, 1);
   Items[0].State := 'invoice';
@@ -408,7 +408,7 @@ begin
 
   // Test empty batch against NeverCalled stub to prove wrapper catches it
   // before reaching the inner engine (raises ETaktGocciaValidationError).
-  Budget := TTaktGocciaBudgetedEngine.Create(NeverCalledRef,
+  Budget := TTaktGocciaBudgetedEngine.Create(NeverCalledEngine,
     TTaktGocciaLimits.Default);
   EmptyItems := nil;
   BatchResult := Budget.DecideBatch(EmptyItems);

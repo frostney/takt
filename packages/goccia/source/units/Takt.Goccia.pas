@@ -403,12 +403,42 @@ begin
 end;
 
 function TakePendingErrorMessage(const AFallback: UnicodeString): UnicodeString;
+var
+  Base: Integer;
+  ErrorSlot: Integer;
+  ErrorName: UnicodeString;
+  ErrorText: UnicodeString;
+  HasName: Boolean;
+  HasMessage: Boolean;
 begin
-  if Pending <> VUndefined then
-    Result := ValueDisplayText(Pending)
-  else
-    Result := AFallback;
-  Pending := VUndefined;
+  if Pending = VUndefined then
+    Exit(AFallback);
+
+  Base := TempTop;
+  try
+    ErrorSlot := TempTop;
+    PushRoot(Pending);
+    Pending := VUndefined;
+    if IsObject(RootAt(ErrorSlot)) then
+    begin
+      HasName := StringDataProperty(RootAt(ErrorSlot), AtomOf('name'),
+        ErrorName);
+      HasMessage := StringDataProperty(RootAt(ErrorSlot), AtomOf('message'),
+        ErrorText);
+      if HasName and HasMessage and (ErrorName <> '') and (ErrorText <> '') then
+        Exit(ErrorName + ': ' + ErrorText);
+      if HasMessage and (ErrorText <> '') then
+        Exit(ErrorText);
+      if HasName and (ErrorName <> '') then
+        Exit(ErrorName);
+      Exit(AFallback);
+    end;
+    Result := ValueDisplayText(RootAt(ErrorSlot));
+    if Result = '' then
+      Result := AFallback;
+  finally
+    PopRoots(TempTop - Base);
+  end;
 end;
 
 constructor TTaktGocciaHost.Create(const ADecisionEngine: IDecisionEngine;

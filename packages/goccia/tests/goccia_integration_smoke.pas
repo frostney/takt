@@ -120,6 +120,11 @@ begin
     Engine.ResultForm := grfString;
     Check(HostA.RegisterGlobal(Engine, ErrorMessage),
       'RegisterGlobal failed: ' + ErrorMessage);
+    Check(not HostA.RegisterGlobal(Engine, ErrorMessage, 'Math'),
+      'RegisterGlobal should refuse overriding built-in Math');
+    Check(Pos('Cannot override', ErrorMessage) > 0,
+      'Expected descriptive RegisterGlobal error message, got: ' +
+      ErrorMessage);
 
     RunResult := Engine.Run('rules-1.js',
       '"use strict";' + LineEnding +

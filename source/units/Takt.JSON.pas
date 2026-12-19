@@ -100,7 +100,6 @@ var
   KindNode: TJSONData;
   InstructionsNode: TJSONData;
   OptionsNode: TJSONData;
-  I: Integer;
 begin
   AQuestion := Default(TTaktQuestion);
   AQuestion.Id := AId;
