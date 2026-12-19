@@ -5,6 +5,7 @@ unit Takt.Goccia.Budget;
 interface
 
 uses
+  SyncObjs,
   SysUtils,
 
   Takt.Engine;
@@ -31,12 +32,20 @@ type
     FInner: IDecisionEngine;
     FLimits: TTaktGocciaLimits;
     FCallsUsed: Integer;
+    FCallsLock: TCriticalSection;
     function ValidateRequest(const AState: UTF8String;
       const AQuestions: TTaktQuestionArray;
       out AErrorMessage: UTF8String): Boolean;
+    function TryAdmitDecide(const AState: UTF8String;
+      const AQuestions: TTaktQuestionArray;
+      out AErrorMessage: UTF8String): Boolean;
+    function TryAdmitBatch(const AItems: TTaktBatchItemArray;
+      out AErrorMessage: UTF8String): Boolean;
+    function GetCallsUsed: Integer;
   public
     constructor Create(const AInner: IDecisionEngine;
       const ALimits: TTaktGocciaLimits);
+    destructor Destroy; override;
 
     function ModelInfo: TTaktModelInfo;
     function Decide(const AState: UTF8String;
@@ -52,7 +61,7 @@ type
     function RemainingCalls: Integer;
 
     property Limits: TTaktGocciaLimits read FLimits;
-    property CallsUsed: Integer read FCallsUsed;
+    property CallsUsed: Integer read GetCallsUsed;
   end;
 
 procedure TaktValidateGocciaLimits(const ALimits: TTaktGocciaLimits);
@@ -74,7 +83,7 @@ const
   STRICT_MAX_OPTIONS_PER_QUESTION = 8;
   STRICT_MAX_INSTRUCTIONS_BYTES = 256;
   STRICT_MAX_OPTION_BYTES = 128;
-  STRICT_MAX_BATCH_ITEMS = 4;
+  STRICT_MAX_BATCH_ITEMS = 0;
 
 class function TTaktGocciaLimits.Default: TTaktGocciaLimits;
 begin
@@ -130,12 +139,29 @@ constructor TTaktGocciaBudgetedEngine.Create(const AInner: IDecisionEngine;
 begin
   inherited Create;
   if AInner = nil then
-    raise ETaktGocciaInvalidLimitsError.Create(
-      'Host decision engine must not be nil');
+    raise EArgumentNilException.Create('Host decision engine must not be nil');
   TaktValidateGocciaLimits(ALimits);
   FInner := AInner;
   FLimits := ALimits;
   FCallsUsed := 0;
+  FCallsLock := TCriticalSection.Create;
+end;
+
+destructor TTaktGocciaBudgetedEngine.Destroy;
+begin
+  FCallsLock.Free;
+  FInner := nil;
+  inherited Destroy;
+end;
+
+function TTaktGocciaBudgetedEngine.GetCallsUsed: Integer;
+begin
+  FCallsLock.Acquire;
+  try
+    Result := FCallsUsed;
+  finally
+    FCallsLock.Release;
+  end;
 end;
 
 function TTaktGocciaBudgetedEngine.ValidateRequest(const AState: UTF8String;
@@ -143,7 +169,7 @@ function TTaktGocciaBudgetedEngine.ValidateRequest(const AState: UTF8String;
 var
   I: Integer;
   J: Integer;
-  OptionBytes: Integer;
+  OptionBytes: Int64;
 begin
   AErrorMessage := '';
   if Length(AState) > FLimits.MaxStateBytes then
@@ -187,9 +213,9 @@ begin
 
     for J := 0 to High(AQuestions[I].Options) do
     begin
-      OptionBytes := Length(AQuestions[I].Options[J].Key) +
-        Length(AQuestions[I].Options[J].Description);
-      if OptionBytes > FLimits.MaxOptionBytes then
+      OptionBytes := Int64(Length(AQuestions[I].Options[J].Key)) +
+        Int64(Length(AQuestions[I].Options[J].Description));
+      if OptionBytes > Int64(FLimits.MaxOptionBytes) then
       begin
         AErrorMessage := UTF8String(Format(
           'Question "%s" option "%s" length %d bytes exceeds limit of %d bytes',
@@ -203,6 +229,84 @@ begin
   Result := True;
 end;
 
+function TTaktGocciaBudgetedEngine.TryAdmitDecide(const AState: UTF8String;
+  const AQuestions: TTaktQuestionArray; out AErrorMessage: UTF8String): Boolean;
+begin
+  if not ValidateRequest(AState, AQuestions, AErrorMessage) then
+    Exit(False);
+
+  FCallsLock.Acquire;
+  try
+    if FCallsUsed >= FLimits.MaxCalls then
+    begin
+      AErrorMessage := UTF8String(Format(
+        'Decision call budget exhausted (%d/%d calls used)',
+        [FCallsUsed, FLimits.MaxCalls]));
+      Exit(False);
+    end;
+    // Charge before invoking FInner so failing inner calls cannot bypass quota.
+    Inc(FCallsUsed);
+  finally
+    FCallsLock.Release;
+  end;
+  Result := True;
+end;
+
+function TTaktGocciaBudgetedEngine.TryAdmitBatch(
+  const AItems: TTaktBatchItemArray; out AErrorMessage: UTF8String): Boolean;
+var
+  I: Integer;
+  Remaining: Integer;
+begin
+  AErrorMessage := '';
+  if not FLimits.AllowBatch then
+  begin
+    AErrorMessage := 'Batch decision calls are disabled by host policy';
+    Exit(False);
+  end;
+
+  if Length(AItems) = 0 then
+  begin
+    AErrorMessage := 'Batch must contain at least one item';
+    Exit(False);
+  end;
+
+  if Length(AItems) > FLimits.MaxBatchItems then
+  begin
+    AErrorMessage := UTF8String(Format(
+      'Batch item count %d exceeds limit of %d',
+      [Length(AItems), FLimits.MaxBatchItems]));
+    Exit(False);
+  end;
+
+  for I := 0 to High(AItems) do
+    if not ValidateRequest(AItems[I].State, AItems[I].Questions,
+      AErrorMessage) then
+    begin
+      AErrorMessage := UTF8String(Format(
+        'Batch item %d rejected: %s', [I, string(AErrorMessage)]));
+      Exit(False);
+    end;
+
+  FCallsLock.Acquire;
+  try
+    Remaining := FLimits.MaxCalls - FCallsUsed;
+    if Remaining < 0 then
+      Remaining := 0;
+    if Length(AItems) > Remaining then
+    begin
+      AErrorMessage := UTF8String(Format(
+        'Batch of %d items exceeds remaining call budget (%d/%d calls remaining)',
+        [Length(AItems), Remaining, FLimits.MaxCalls]));
+      Exit(False);
+    end;
+    Inc(FCallsUsed, Length(AItems));
+  finally
+    FCallsLock.Release;
+  end;
+  Result := True;
+end;
+
 function TTaktGocciaBudgetedEngine.ModelInfo: TTaktModelInfo;
 begin
   Result := FInner.ModelInfo;
@@ -210,14 +314,24 @@ end;
 
 function TTaktGocciaBudgetedEngine.RemainingCalls: Integer;
 begin
-  Result := FLimits.MaxCalls - FCallsUsed;
-  if Result < 0 then
-    Result := 0;
+  FCallsLock.Acquire;
+  try
+    Result := FLimits.MaxCalls - FCallsUsed;
+    if Result < 0 then
+      Result := 0;
+  finally
+    FCallsLock.Release;
+  end;
 end;
 
 procedure TTaktGocciaBudgetedEngine.ResetCallCount;
 begin
-  FCallsUsed := 0;
+  FCallsLock.Acquire;
+  try
+    FCallsUsed := 0;
+  finally
+    FCallsLock.Release;
+  end;
 end;
 
 function TTaktGocciaBudgetedEngine.Decide(const AState: UTF8String;
@@ -225,47 +339,18 @@ function TTaktGocciaBudgetedEngine.Decide(const AState: UTF8String;
 var
   ErrorMessage: UTF8String;
 begin
-  if RemainingCalls < 1 then
-    Exit(TaktDecisionError(FInner.ModelInfo.Name, UTF8String(Format(
-      'Decision call budget exhausted (%d/%d calls used)',
-      [FCallsUsed, FLimits.MaxCalls]))));
-
-  if not ValidateRequest(AState, AQuestions, ErrorMessage) then
+  if not TryAdmitDecide(AState, AQuestions, ErrorMessage) then
     Exit(TaktDecisionError(FInner.ModelInfo.Name, ErrorMessage));
-
-  Inc(FCallsUsed);
   Result := FInner.Decide(AState, AQuestions);
 end;
 
 function TTaktGocciaBudgetedEngine.DecideBatch(
   const AItems: TTaktBatchItemArray): TTaktBatchResult;
 var
-  I: Integer;
   ErrorMessage: UTF8String;
 begin
-  if not FLimits.AllowBatch then
-    Exit(TaktBatchError('Batch decision calls are disabled by host policy'));
-
-  if Length(AItems) = 0 then
-    Exit(TaktBatchError('Batch must contain at least one item'));
-
-  if Length(AItems) > FLimits.MaxBatchItems then
-    Exit(TaktBatchError(UTF8String(Format(
-      'Batch item count %d exceeds limit of %d',
-      [Length(AItems), FLimits.MaxBatchItems]))));
-
-  if Length(AItems) > RemainingCalls then
-    Exit(TaktBatchError(UTF8String(Format(
-      'Batch of %d items exceeds remaining call budget (%d/%d calls remaining)',
-      [Length(AItems), RemainingCalls, FLimits.MaxCalls]))));
-
-  for I := 0 to High(AItems) do
-    if not ValidateRequest(AItems[I].State, AItems[I].Questions,
-      ErrorMessage) then
-      Exit(TaktBatchError(UTF8String(Format(
-        'Batch item %d rejected: %s', [I, string(ErrorMessage)]))));
-
-  Inc(FCallsUsed, Length(AItems));
+  if not TryAdmitBatch(AItems, ErrorMessage) then
+    Exit(TaktBatchError(ErrorMessage));
   Result := FInner.DecideBatch(AItems);
 end;
 
@@ -275,49 +360,18 @@ function TTaktGocciaBudgetedEngine.ExecuteDecideOrRaise(
 var
   ErrorMessage: UTF8String;
 begin
-  if RemainingCalls < 1 then
-    raise ETaktGocciaBudgetError.CreateFmt(
-      'Decision call budget exhausted (%d/%d calls used)',
-      [FCallsUsed, FLimits.MaxCalls]);
-
-  if not ValidateRequest(AState, AQuestions, ErrorMessage) then
+  if not TryAdmitDecide(AState, AQuestions, ErrorMessage) then
     raise ETaktGocciaBudgetError.Create(string(ErrorMessage));
-
-  Inc(FCallsUsed);
   Result := FInner.Decide(AState, AQuestions);
 end;
 
 function TTaktGocciaBudgetedEngine.ExecuteBatchOrRaise(
   const AItems: TTaktBatchItemArray): TTaktBatchResult;
 var
-  I: Integer;
   ErrorMessage: UTF8String;
 begin
-  if not FLimits.AllowBatch then
-    raise ETaktGocciaBudgetError.Create(
-      'Batch decision calls are disabled by host policy');
-
-  if Length(AItems) = 0 then
-    raise ETaktGocciaBudgetError.Create(
-      'Batch must contain at least one item');
-
-  if Length(AItems) > FLimits.MaxBatchItems then
-    raise ETaktGocciaBudgetError.CreateFmt(
-      'Batch item count %d exceeds limit of %d',
-      [Length(AItems), FLimits.MaxBatchItems]);
-
-  if Length(AItems) > RemainingCalls then
-    raise ETaktGocciaBudgetError.CreateFmt(
-      'Batch of %d items exceeds remaining call budget (%d/%d calls remaining)',
-      [Length(AItems), RemainingCalls, FLimits.MaxCalls]);
-
-  for I := 0 to High(AItems) do
-    if not ValidateRequest(AItems[I].State, AItems[I].Questions,
-      ErrorMessage) then
-      raise ETaktGocciaBudgetError.CreateFmt(
-        'Batch item %d rejected: %s', [I, string(ErrorMessage)]);
-
-  Inc(FCallsUsed, Length(AItems));
+  if not TryAdmitBatch(AItems, ErrorMessage) then
+    raise ETaktGocciaBudgetError.Create(string(ErrorMessage));
   Result := FInner.DecideBatch(AItems);
 end;
 

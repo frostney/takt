@@ -1,13 +1,13 @@
 # takt-goccia
 
-Optional [GocciaScript](https://github.com/frostney/GocciaScript) host-capability adapter for `takt` (targeting GocciaScript's `Goccia.Embed` / `Goccia.Core` / `Goccia.VM` engine API).
+Optional [GocciaScript](https://github.com/frostney/GocciaScript) host-capability adapter for `takt` (verified against GocciaScript `main` commit `4d644a2d`, targeting the `Goccia.Embed` / `Goccia.Core` / `Goccia.VM` engine API).
 
 Core `takt` stays free of third-party runtime dependencies; hosts that embed GocciaScript can opt into this subpackage to expose a host-injected `IDecisionEngine` to scripts under explicit call and payload budgets.
 
 ## Capability Model
 
 - **Host-injected only:** The Pascal host loads the `ITaktModel`, creates an `IDecisionEngine`, configures `TTaktGocciaLimits`, creates a `TTaktGocciaHost`, and attaches it to a `TGocciaEngine` (`Goccia.Embed`) via `RegisterModule` (`'host:takt'`) and/or `RegisterGlobal` (`'takt'`).
-- **No filesystem or model-loading surface:** Scripts never receive file paths, model loaders, or unload handles. Works cleanly even on `Engine.Bare := True` engines. The exposed surface is a frozen seven-member allowlist:
+- **No filesystem or model-loading surface:** Scripts never receive file paths, model loaders, or unload handles. Works cleanly even on `Engine.Bare := True` engines. The exposed surface is a frozen seven-member allowlist (both the global namespace object and every exported method object are frozen via `SetIntegrityLevel`; note that `InjectGlobalBinding` binds `takt` as a `const` global lexical binding with a non-enumerable mirror on `globalThis`):
   - `version` — `takt` library version string
   - `decide(state, questions)` — runs one decision call (consumes 1 call from budget)
   - `decideBatch(items)` — runs a batch of `{ state, questions }` items when `allowBatch` is enabled (validates all items atomically and consumes `items.length` calls)
@@ -15,9 +15,14 @@ Core `takt` stays free of third-party runtime dependencies; hosts that embed Goc
   - `limits()` — returns the active host budget configuration
   - `remainingCalls()` — remaining calls in the current budget window
   - `callsUsed()` — calls consumed since creation or the host's last `ResetCallCount()`
-- **Explicit budgets:** `TTaktGocciaLimits.Default` (32 calls, 8 KiB state, 8 questions, 16 options, batch up to 16) and `TTaktGocciaLimits.Strict` (8 calls, 4 KiB state, 4 questions, 8 options, batch disabled).
-- **Clean JS errors:** Invalid argument types throw `TypeError`; budget and range violations throw `RangeError` without burning quota; engine errors throw `Error`. No Pascal exception escapes across `TNativeFn`.
-- **GC & teardown safety:** Every `TValue` held across an allocation is rooted with `PushRoot`/`RootAt`/`PopRoots`. Each `TTaktGocciaHost` binds via a 24-bit per-thread slot ID (`NewNativeFunctionData`/`NativeData`) cleared on `Destroy`, so detached callbacks fail cleanly instead of dangling.
+- **Question schema:** Matches `Takt.JSON` (`type`/`kind`, required `instructions`, `options`/`criteria`), plus optional JS ergonomics: `levels` as an alias for `score` options, and optional `falseDescription`/`trueDescription` for `noul` questions.
+- **Explicit budgets & charging:**
+  - `TTaktGocciaLimits.Default`: `32` calls, `8192` state bytes, `8` questions, `16` options per question, `512` instruction bytes, `256` option bytes, `16` batch items (`allowBatch = true`).
+  - `TTaktGocciaLimits.Strict`: `8` calls, `4096` state bytes, `4` questions, `8` options per question, `256` instruction bytes, `128` option bytes, `0` batch items (`allowBatch = false`).
+  - Requests rejected by input validation or budget checks do **not** burn quota. Calls that pass admission and invoke the inner `IDecisionEngine` **do** count toward `MaxCalls`, even if the backend returns an error, so failing calls cannot spin indefinitely.
+  - `TTaktGocciaBudgetedEngine` guards call accounting with a `TCriticalSection` and is safe to use standalone across threads.
+- **Thread ownership & teardown safety:** `TTaktGocciaHost` must be created and registered on the engine's owning thread (matching GocciaScript's one-engine-per-thread model). Each host binds callbacks with a 24-bit handle encoding an 8-bit slot index and a 16-bit non-zero generation counter; `Destroy` may run from any thread and increments the generation under a lock so any detached callback fails cleanly with `TypeError` instead of dangling or aliasing a newer host.
+- **Clean JS errors:** Invalid argument types throw `TypeError`; budget and range violations throw `RangeError`; engine errors throw `Error`. Every `TNativeFn` and native module factory wraps its body in `try..except` so no Pascal exception escapes into the VM. Every `TValue` held across an allocation is rooted with `PushRoot`/`RootAt`/`PopRoots`.
 
 ## Host Attachment Example
 
@@ -69,22 +74,27 @@ end;
 
 ## Testing
 
-- **Budget unit suite (no GocciaScript checkout required, runs in CI):**
+- **Budget unit suite (no GocciaScript checkout required; discovered and run automatically by root `lwpt test` in CI):**
   ```sh
-  lwpt run test-goccia-budget
+  lwpt test packages/goccia/source/units/Takt.Goccia.Budget.Test.pas
   ```
-- **Live GocciaScript integration smoke test (native `host:takt` module + frozen global, optional live GGUF model):**
+- **Subpackage formatting, complexity, and duplication gates (also run in CI):**
+  ```sh
+  (cd packages/goccia && lwpt format --check && lwpt health && lwpt duplication)
+  ```
+- **Live GocciaScript integration smoke test (runs both dev and prod builds, `host:takt` module, frozen global, detached-host generation check, reproducible 32 KiB nursery GC stress, and optional live GGUF model):**
+  First run `./build.pas engine` once inside your GocciaScript checkout (commit `4d644a2d` or newer with `source/engine/`) to generate `build/engine/gen/*.inc`, then run:
   ```sh
   bash packages/goccia/scripts/test-goccia.sh --goccia-dir /path/to/GocciaScript
   bash packages/goccia/scripts/test-goccia.sh --goccia-dir /path/to/GocciaScript --model ~/.cache/takt/Laya-Q8_0.gguf
   ```
 
-## Notes for Upstreaming `lwpt` Support in GocciaScript
+## Packaging Notes (`lwpt` Compatibility)
 
-Building `takt-goccia` directly against GocciaScript's `Goccia.Embed` engine surfaced five concrete items to address when adding a root `lwpt.toml` to `GocciaScript`:
+Until `GocciaScript` ships its own `lwpt.toml` manifest, hosts consuming `takt-goccia` pass `GocciaScript`'s unit/include roots directly (see `packages/goccia/scripts/test-goccia.sh`). Key packaging constraints observed while integrating against `Goccia.Embed`:
 
-1. **Build-time generated prelude includes (`build/engine/gen/*.inc`) and `Goccia.PreludeSnapshot.inc`:** `Goccia.Embed` includes 24 generated JS prelude `.inc` files and a per-target `Goccia.PreludeSnapshot.inc`. An `lwpt` package needs a declarative pre-build/generated-asset step (plus a default empty-snapshot fallback include) so consumers do not run `build.pas` out of band.
-2. **Compiled `.res` resources (`source/generated/*.res`):** FPC resolves `{$R ...}` resources relative to the `-FU` unit output directory, so `lwpt` needs a way for a package to publish `.res` assets alongside units (or resolve them from the package directory).
-3. **Compiler mode boundary (`delphiunicode` vs `delphi`) and `-OoNOFASTMATH`:** `GocciaScript` compiles with `{$mode delphiunicode}` (`string` = `UnicodeString`) and requires `-OoNOFASTMATH` for IEEE-754 correctness, while `takt` and `lwpt` use `{$mode delphi}` (`UTF8String`). Bridge units compile in `{$mode delphiunicode}` and convert explicitly at the `Takt.Engine` boundary.
-4. **Exact `fpc-toolchain` build identity pinning:** `GocciaScript` pins an exact `toolchain.lock` build (e.g. `3.3.1+14`) whereas `lwpt.toml` currently pins `version = "3.3.1"`. Matching build-identity pins (or keeping compatibility across `3.3.1+N` builds) avoids `Generics.Defaults` / RTL drift across consumers.
-5. **Multi-root units and shared utility overlap:** `GocciaScript` spans four library roots (`source/engine`, `source/units`, `source/shared`, `source/generated`), and `source/shared/` still contains `Shared.inc`, `TestingPascalLibrary.pas`, `HTTPClient.pas`, and `OrderedStringMap.pas`, which collide with `lwpt`'s canonical packages when both appear on `-Fu`/`-Fi`. Completing Path A adoption removes those collisions so `packages/goccia/lwpt.toml` can depend on `gocciascript` cleanly.
+1. **Generated prelude includes (`build/engine/gen/*.inc`) and `Goccia.PreludeSnapshot.inc`:** `Goccia.Embed` includes generated JS preludes and a per-target snapshot include (an empty snapshot stub works for embedders that compile preludes at engine startup).
+2. **Compiled `.res` resources (`source/generated/*.res`):** FPC resolves `{$R ...}` resources from the `-FU` unit output directory, so build scripts copy `source/generated/*.res` into `-FU`.
+3. **Compiler mode boundary (`delphiunicode` vs `delphi`) and `-OoNOFASTMATH`:** `GocciaScript` compiles in `{$mode delphiunicode}` (`string` = `UnicodeString`) with `-OoNOFASTMATH`, while core `takt` uses `{$mode delphi}` (`UTF8String`). `Takt.Goccia.pas` and `Takt.Goccia.Marshaling.pas` compile in `{$mode delphiunicode}` and convert explicitly at the `Takt.Engine` boundary.
+4. **Compiler build alignment (`toolchain.lock`):** `GocciaScript` pins an exact `fpc-toolchain` build identity (`toolchain.lock`), which `test-goccia.sh` resolves automatically when installed.
+5. **Multi-root layout and shared-unit overlap:** `GocciaScript` uses four library roots (`source/engine`, `source/units`, `source/shared`, `source/generated`), and `source/shared/` currently carries its own `Shared.inc`, `TestingPascalLibrary.pas`, `HTTPClient.pas`, and `OrderedStringMap.pas`, which overlap with `lwpt`'s canonical packages until `GocciaScript` migrates to `lwpt` package dependencies.

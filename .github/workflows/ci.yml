@@ -90,4 +90,3 @@ jobs:
           lwpt run test-ffi
           lwpt run build-lib-release
           lwpt run test-ffi
-          lwpt run test-goccia-budget

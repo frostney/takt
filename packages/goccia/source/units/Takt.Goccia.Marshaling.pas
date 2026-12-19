@@ -35,7 +35,8 @@ function TaktUnicodeToUTF8(const AValue: UnicodeString): UTF8String; inline;
 function TaktUTF8ToUnicode(const AValue: UTF8String): UnicodeString; inline;
 function TaktIsJSArray(const AValue: TValue): Boolean; inline;
 function TaktRequireStringValue(const AValue: TValue;
-  const AContext: UnicodeString; out AText: UTF8String): Boolean;
+  const AContext: UnicodeString; const AMaxBytes: Integer;
+  out AText: UTF8String): Boolean;
 
 function TaktParseQuestionsValue(const AValueSlot: Integer;
   const ALimits: TTaktGocciaLimits; out AQuestions: TTaktQuestionArray): Boolean;
@@ -81,17 +82,34 @@ begin
 end;
 
 function TaktRequireStringValue(const AValue: TValue;
-  const AContext: UnicodeString; out AText: UTF8String): Boolean;
+  const AContext: UnicodeString; const AMaxBytes: Integer;
+  out AText: UTF8String): Boolean;
+var
+  RawStr: PStr;
+  TextWide: UnicodeString;
 begin
   AText := '';
   if not IsString(AValue) then
     Exit(ThrowTypeError(AContext + ' must be a string'));
-  AText := TaktUnicodeToUTF8(StrToUnicode(StrOf(AValue)));
+  RawStr := StrOf(AValue);
+  // Every UTF-16 code unit encodes to at least 1 UTF-8 byte (surrogate pairs
+  // are 2 UTF-16 units -> 4 UTF-8 bytes), so code-unit length > AMaxBytes
+  // strictly guarantees UTF-8 byte length > AMaxBytes without allocating.
+  if (AMaxBytes > 0) and (RawStr^.Len > AMaxBytes) then
+    Exit(ThrowError('RangeError', AContext + ' length exceeds limit of ' +
+      UnicodeString(IntToStr(AMaxBytes)) + ' bytes'));
+  TextWide := StrToUnicode(RawStr);
+  AText := TaktUnicodeToUTF8(TextWide);
+  if (AMaxBytes > 0) and (Length(AText) > AMaxBytes) then
+    Exit(ThrowError('RangeError', AContext + ' length ' +
+      UnicodeString(IntToStr(Length(AText))) + ' bytes exceeds limit of ' +
+      UnicodeString(IntToStr(AMaxBytes)) + ' bytes'));
   Result := True;
 end;
 
 function ReadOptionalStringProp(const AObjSlot: Integer;
-  const APropName, AContext: UnicodeString; out AText: UTF8String): Boolean;
+  const APropName, AContext: UnicodeString; const AMaxBytes: Integer;
+  out AText: UTF8String): Boolean;
 var
   Val: TValue;
 begin
@@ -100,24 +118,19 @@ begin
     Exit(False);
   if IsNullish(Val) then
     Exit(True);
-  if not IsString(Val) then
-    Exit(ThrowTypeError(AContext + '.' + APropName + ' must be a string'));
-  AText := TaktUnicodeToUTF8(StrToUnicode(StrOf(Val)));
-  Result := True;
+  Result := TaktRequireStringValue(Val, AContext + '.' + APropName, AMaxBytes,
+    AText);
 end;
 
 function ParseOptionEntry(const AElem: TValue; const AContext: UnicodeString;
-  out AOption: TTaktOption): Boolean;
+  const AMaxOptionBytes: Integer; out AOption: TTaktOption): Boolean;
 var
   ElemSlot: Integer;
   KeyVal: TValue;
 begin
   AOption := Default(TTaktOption);
   if IsString(AElem) then
-  begin
-    AOption.Key := TaktUnicodeToUTF8(StrToUnicode(StrOf(AElem)));
-    Exit(True);
-  end;
+    Exit(TaktRequireStringValue(AElem, AContext, AMaxOptionBytes, AOption.Key));
   if not IsPlainObjectValue(AElem) then
     Exit(ThrowTypeError(AContext +
       ' must be a string or { key, description } object'));
@@ -127,17 +140,18 @@ begin
   try
     if not GetV(RootAt(ElemSlot), AtomOf('key'), KeyVal) then
       Exit(False);
-    if not TaktRequireStringValue(KeyVal, AContext + '.key', AOption.Key) then
+    if not TaktRequireStringValue(KeyVal, AContext + '.key', AMaxOptionBytes,
+      AOption.Key) then
       Exit(False);
     Result := ReadOptionalStringProp(ElemSlot, 'description', AContext,
-      AOption.Description);
+      AMaxOptionBytes, AOption.Description);
   finally
     PopRoots(TempTop - ElemSlot);
   end;
 end;
 
 function ParseOptionsArray(const AArrSlot: Integer;
-  const AContext: UnicodeString; const AMaxOptions: Integer;
+  const AContext: UnicodeString; const ALimits: TTaktGocciaLimits;
   out AOptions: TTaktOptionArray): Boolean;
 var
   Count64: Int64;
@@ -147,10 +161,10 @@ var
 begin
   AOptions := nil;
   Count64 := ArrayLength(ObjOf(RootAt(AArrSlot)));
-  if (Count64 < 0) or (Count64 > AMaxOptions) then
+  if (Count64 < 0) or (Count64 > ALimits.MaxOptionsPerQuestion) then
     Exit(ThrowError('RangeError', AContext + ' count ' +
       UnicodeString(IntToStr(Count64)) + ' exceeds limit of ' +
-      UnicodeString(IntToStr(AMaxOptions))));
+      UnicodeString(IntToStr(ALimits.MaxOptionsPerQuestion))));
 
   Count := Integer(Count64);
   SetLength(AOptions, Count);
@@ -159,14 +173,15 @@ begin
     if not GetElemV(RootAt(AArrSlot), MkInt(I), Elem) then
       Exit(False);
     if not ParseOptionEntry(Elem,
-      AContext + '[' + UnicodeString(IntToStr(I)) + ']', AOptions[I]) then
+      AContext + '[' + UnicodeString(IntToStr(I)) + ']',
+      ALimits.MaxOptionBytes, AOptions[I]) then
       Exit(False);
   end;
   Result := True;
 end;
 
 function ParseOptionsObject(const AObjSlot: Integer;
-  const AContext: UnicodeString; const AMaxOptions: Integer;
+  const AContext: UnicodeString; const ALimits: TTaktGocciaLimits;
   out AOptions: TTaktOptionArray): Boolean;
 var
   Base: Integer;
@@ -186,30 +201,27 @@ begin
     KeysSlot := TempTop;
     PushRoot(KeysVal);
     KeyCount := ArrayLen(ObjOf(RootAt(KeysSlot)));
-    if KeyCount > AMaxOptions then
+    if KeyCount > ALimits.MaxOptionsPerQuestion then
       Exit(ThrowError('RangeError', AContext + ' count ' +
         UnicodeString(IntToStr(KeyCount)) + ' exceeds limit of ' +
-        UnicodeString(IntToStr(AMaxOptions))));
+        UnicodeString(IntToStr(ALimits.MaxOptionsPerQuestion))));
 
     SetLength(AOptions, KeyCount);
     for I := 0 to KeyCount - 1 do
     begin
       if not GetElemV(RootAt(KeysSlot), MkInt(I), KeyVal) then
         Exit(False);
-      if not IsString(KeyVal) then
-        Continue;
+      if not TaktRequireStringValue(KeyVal, AContext + ' key',
+        ALimits.MaxOptionBytes, AOptions[I].Key) then
+        Exit(False);
       KeyName := StrToUnicode(StrOf(KeyVal));
-      AOptions[I].Key := TaktUnicodeToUTF8(KeyName);
       if not GetV(RootAt(AObjSlot), AtomOf(KeyName), PropVal) then
         Exit(False);
       if IsNullish(PropVal) then
         AOptions[I].Description := ''
-      else if IsString(PropVal) then
-        AOptions[I].Description := TaktUnicodeToUTF8(
-          StrToUnicode(StrOf(PropVal)))
-      else
-        Exit(ThrowTypeError(AContext + '.' + KeyName +
-          ' description must be a string or null'));
+      else if not TaktRequireStringValue(PropVal, AContext + '.' + KeyName,
+        ALimits.MaxOptionBytes, AOptions[I].Description) then
+        Exit(False);
     end;
     Result := True;
   finally
@@ -245,7 +257,7 @@ end;
 
 function ParseQuestionOptionsValue(const AOptionsVal: TValue;
   const AKind: TTaktQuestionKind; const AContext: UnicodeString;
-  const AMaxOptions: Integer; out AOptions: TTaktOptionArray): Boolean;
+  const ALimits: TTaktGocciaLimits; out AOptions: TTaktOptionArray): Boolean;
 var
   OptionsSlot: Integer;
 begin
@@ -258,15 +270,14 @@ begin
   try
     if TaktIsJSArray(RootAt(OptionsSlot)) then
     begin
-      if not ParseOptionsArray(OptionsSlot, AContext, AMaxOptions,
-        AOptions) then
+      if not ParseOptionsArray(OptionsSlot, AContext, ALimits, AOptions) then
         Exit(False);
       if AKind = tqkScore then
         NormalizeScoreOptions(AOptions);
       Exit(True);
     end;
     if IsObject(RootAt(OptionsSlot)) then
-      Exit(ParseOptionsObject(OptionsSlot, AContext, AMaxOptions, AOptions));
+      Exit(ParseOptionsObject(OptionsSlot, AContext, ALimits, AOptions));
     Result := ThrowTypeError(AContext + ' must be an array or object');
   finally
     PopRoots(TempTop - OptionsSlot);
@@ -278,6 +289,7 @@ function ParseSingleQuestion(const AId: UTF8String; const AObjSlot: Integer;
 var
   KindVal: TValue;
   KindText: UTF8String;
+  InstrVal: TValue;
   OptionsVal: TValue;
   ContextLabel: UnicodeString;
   FalseDesc: UTF8String;
@@ -292,29 +304,32 @@ begin
   if IsNullish(KindVal) then
     if not GetV(RootAt(AObjSlot), AtomOf('kind'), KindVal) then
       Exit(False);
-  if not TaktRequireStringValue(KindVal, ContextLabel + '.type', KindText) then
+  if not TaktRequireStringValue(KindVal, ContextLabel + '.type', 32,
+    KindText) then
     Exit(False);
   if not TryParseTaktQuestionKind(KindText, AQuestion.Kind) then
     Exit(ThrowError('RangeError', 'Unsupported question type "' +
       TaktUTF8ToUnicode(KindText) + '" (expected choice, score, or noul)'));
 
-  if not ReadOptionalStringProp(AObjSlot, 'instructions', ContextLabel,
-    AQuestion.Instructions) then
+  if not GetV(RootAt(AObjSlot), AtomOf('instructions'), InstrVal) then
     Exit(False);
+  if not TaktRequireStringValue(InstrVal, ContextLabel + '.instructions',
+    ALimits.MaxInstructionsBytes, AQuestion.Instructions) then
+    Exit(False);
+
   if not ReadQuestionOptionsProp(AObjSlot, AQuestion.Kind, OptionsVal) then
     Exit(False);
   if not ParseQuestionOptionsValue(OptionsVal, AQuestion.Kind,
-    ContextLabel + '.options', ALimits.MaxOptionsPerQuestion,
-    AQuestion.Options) then
+    ContextLabel + '.options', ALimits, AQuestion.Options) then
     Exit(False);
 
   if (AQuestion.Kind = tqkNoul) and (Length(AQuestion.Options) = 0) then
   begin
     if not ReadOptionalStringProp(AObjSlot, 'falseDescription', ContextLabel,
-      FalseDesc) then
+      ALimits.MaxOptionBytes, FalseDesc) then
       Exit(False);
     if not ReadOptionalStringProp(AObjSlot, 'trueDescription', ContextLabel,
-      TrueDesc) then
+      ALimits.MaxOptionBytes, TrueDesc) then
       Exit(False);
     AQuestion := TaktCreateNoulQuestion(AQuestion.Id, AQuestion.Instructions,
       FalseDesc, TrueDesc);
@@ -352,7 +367,7 @@ begin
     PushRoot(Elem);
     try
       if not ReadOptionalStringProp(ElemSlot, 'id',
-        'questions[' + UnicodeString(IntToStr(I)) + ']', QuestionId) then
+        'questions[' + UnicodeString(IntToStr(I)) + ']', 256, QuestionId) then
         Exit(False);
       if QuestionId = '' then
         QuestionId := UTF8String('q' + IntToStr(I));
@@ -397,8 +412,6 @@ begin
     begin
       if not GetElemV(RootAt(KeysSlot), MkInt(I), KeyVal) then
         Exit(False);
-      if not IsString(KeyVal) then
-        Continue;
       KeyName := StrToUnicode(StrOf(KeyVal));
       if not GetV(RootAt(AValueSlot), AtomOf(KeyName), Elem) then
         Exit(False);
@@ -466,7 +479,7 @@ begin
         Exit(False);
       if not TaktRequireStringValue(StateVal,
         'items[' + UnicodeString(IntToStr(I)) + '].state',
-        AItems[I].State) then
+        ALimits.MaxStateBytes, AItems[I].State) then
         Exit(False);
       if not GetV(RootAt(ElemSlot), AtomOf('questions'), QuestionsVal) then
         Exit(False);
