@@ -5,7 +5,6 @@ unit Takt.CABI;
 interface
 
 const
-  TAKT_CABI_VERSION: PAnsiChar = '0.1.0';
   TAKT_CABI_BACKEND_AUTO = 0;
   TAKT_CABI_BACKEND_METAL = 1;
   TAKT_CABI_BACKEND_CPU = 2;
@@ -45,6 +44,7 @@ uses
   Takt.Reference;
 
 const
+  TAKT_CABI_VERSION_CSTRING: PAnsiChar = TAKT_VERSION;
   MODEL_HANDLE_MAGIC = UInt32($544B4D44);
   ENGINE_HANDLE_MAGIC = UInt32($544B454E);
   EMPTY_CSTRING: AnsiChar = #0;
@@ -73,6 +73,14 @@ end;
 procedure SetLastError(const AMessage: UTF8String);
 begin
   ThreadLastError := AMessage;
+end;
+
+procedure CaptureInternalError;
+begin
+  if ExceptObject is Exception then
+    SetLastError(UTF8String(Exception(ExceptObject).Message))
+  else
+    SetLastError('Unknown internal error');
 end;
 
 function AllocateCString(const AText: UTF8String): PAnsiChar;
@@ -171,14 +179,10 @@ end;
 
 function InternalLastError: PAnsiChar;
 begin
-  try
-    if Length(ThreadLastError) = 0 then
-      Result := @EMPTY_CSTRING
-    else
-      Result := PAnsiChar(ThreadLastError);
-  except
-    Result := @EMPTY_CSTRING;
-  end;
+  if Length(ThreadLastError) = 0 then
+    Result := @EMPTY_CSTRING
+  else
+    Result := PAnsiChar(ThreadLastError);
 end;
 
 procedure InternalFreeString(AText: PAnsiChar);
@@ -219,10 +223,7 @@ begin
     Model := TaktLoadLayaModel(FilePath, Backend, ExpectedHash);
     Result := WrapModel(Model);
   except
-    on Error: Exception do
-      SetLastError(UTF8String(Error.Message));
-    else
-      SetLastError('Unknown internal error');
+    CaptureInternalError;
   end;
 end;
 
@@ -236,10 +237,7 @@ begin
     Model := TTaktReferenceModel.Create;
     Result := WrapModel(Model);
   except
-    on Error: Exception do
-      SetLastError(UTF8String(Error.Message));
-    else
-      SetLastError('Unknown internal error');
+    CaptureInternalError;
   end;
 end;
 
@@ -256,10 +254,7 @@ begin
     InfoJSON := TaktModelInfoToJSON(Box^.Model.Info);
     Result := AllocateCString(InfoJSON);
   except
-    on Error: Exception do
-      SetLastError(UTF8String(Error.Message));
-    else
-      SetLastError('Unknown internal error');
+    CaptureInternalError;
   end;
 end;
 
@@ -275,10 +270,7 @@ begin
     if Box^.Model.IsLoaded then
       Result := 1;
   except
-    on Error: Exception do
-      SetLastError(UTF8String(Error.Message));
-    else
-      SetLastError('Unknown internal error');
+    CaptureInternalError;
   end;
 end;
 
@@ -294,10 +286,7 @@ begin
       Exit;
     Box^.Model.Unload;
   except
-    on Error: Exception do
-      SetLastError(UTF8String(Error.Message));
-    else
-      SetLastError('Unknown internal error');
+    CaptureInternalError;
   end;
 end;
 
@@ -315,10 +304,7 @@ begin
     Box^.Model := nil;
     Dispose(Box);
   except
-    on Error: Exception do
-      SetLastError(UTF8String(Error.Message));
-    else
-      SetLastError('Unknown internal error');
+    CaptureInternalError;
   end;
 end;
 
@@ -339,10 +325,7 @@ begin
     EngineBox^.Engine := Engine;
     Result := EngineBox;
   except
-    on Error: Exception do
-      SetLastError(UTF8String(Error.Message));
-    else
-      SetLastError('Unknown internal error');
+    CaptureInternalError;
   end;
 end;
 
@@ -378,10 +361,7 @@ begin
       SetLastError(DecisionResult.ErrorMessage);
     Result := AllocateCString(TaktDecisionResultToJSON(DecisionResult));
   except
-    on Error: Exception do
-      SetLastError(UTF8String(Error.Message));
-    else
-      SetLastError('Unknown internal error');
+    CaptureInternalError;
   end;
 end;
 
@@ -415,10 +395,7 @@ begin
       SetLastError(BatchResult.ErrorMessage);
     Result := AllocateCString(TaktBatchResultToJSON(BatchResult));
   except
-    on Error: Exception do
-      SetLastError(UTF8String(Error.Message));
-    else
-      SetLastError('Unknown internal error');
+    CaptureInternalError;
   end;
 end;
 
@@ -436,20 +413,17 @@ begin
     Box^.Engine := nil;
     Dispose(Box);
   except
-    on Error: Exception do
-      SetLastError(UTF8String(Error.Message));
-    else
-      SetLastError('Unknown internal error');
+    CaptureInternalError;
   end;
 end;
 
 { Exported C ABI entry points intentionally hold NO managed locals and NO
   try/finally blocks so FPC emits zero prologue threadvar/exception-frame
-  calls before TaktReadHardwareFPUState snapshots the host thread's FPCR. }
+  calls before TaktReadHardwareFPUState snapshots the host thread's FPU state. }
 
 function TaktCABIVersion: PAnsiChar; cdecl;
 begin
-  Result := TAKT_CABI_VERSION;
+  Result := TAKT_CABI_VERSION_CSTRING;
 end;
 
 function TaktCABILastError: PAnsiChar; cdecl;

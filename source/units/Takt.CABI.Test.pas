@@ -3,11 +3,17 @@ program Takt.CABI.Test;
 {$I Takt.Shared.inc}
 
 uses
-  SysUtils,
-
+  {$IFDEF UNIX}
+  cthreads,
+  pthreads,
+  UnixType,
+  {$ENDIF}
   fpjson,
   jsonparser,
+  SysUtils,
+
   Takt.CABI,
+  Takt.Engine,
   Takt.FPU,
   Takt.Metal,
   TestingPascalLibrary;
@@ -19,7 +25,7 @@ type
     procedure TestVersionAndReferenceDecideLifecycle;
     procedure TestBatchDecideAndUnloadHandling;
     procedure TestNullAndInvalidArgumentsSetAndClearLastError;
-    procedure TestHardwareFPUStatePreservedAcrossCalls;
+    procedure TestHardwareFPUStatePreservedOnForeignThread;
   end;
 
 function TakeAndFreeCString(const AText: PAnsiChar): string;
@@ -55,7 +61,7 @@ var
   CodeProbability: Double;
   Request: UTF8String;
 begin
-  Expect<Boolean>(Length(string(TaktCABIVersion)) >= 5).ToBe(True);
+  Expect<string>(string(TaktCABIVersion)).ToBe(TAKT_VERSION);
 
   Model := TaktCABIModelLoadReference;
   Expect<Boolean>(Model <> nil).ToBe(True);
@@ -220,17 +226,62 @@ begin
   TaktCABIModelFree(Model);
 end;
 
-procedure TCABISuite.TestHardwareFPUStatePreservedAcrossCalls;
+{$IFDEF UNIX}
+type
+  TForeignThreadResult = record
+    ExpectedState: TTaktFPUState;
+    ObservedState: TTaktFPUState;
+  end;
+  PForeignThreadResult = ^TForeignThreadResult;
+
+function ForeignPThreadEntry(AArg: Pointer): Pointer; cdecl;
+var
+  Output: PForeignThreadResult;
+  OriginalState: TTaktFPUState;
+  CustomState: TTaktFPUState;
+  Model: PTaktModelHandle;
+begin
+  Output := PForeignThreadResult(AArg);
+  OriginalState := TaktReadHardwareFPUState;
+  {$IFDEF CPUAARCH64}
+  // Set non-default rounding mode (bits 22-23) + flush-to-zero (bit 24) with
+  // trap bits masked, matching a foreign host thread.
+  CustomState := (OriginalState and not UInt64($9F00)) or UInt64($01C00000);
+  {$ELSEIF defined(CPUX86_64)}
+  // Set round-toward-zero (0x6000) + all MXCSR exceptions masked (0x1F80) while
+  // keeping x87 control word masked (0x003F).
+  CustomState :=
+    UInt64((UInt32(OriginalState and $FFFFFFFF) and not UInt32($6000)) or
+      UInt32($7F80)) or
+    (UInt64(UInt16((OriginalState shr 32) and $FFFF) or UInt16($003F)) shl 32);
+  {$ELSE}
+  CustomState := OriginalState;
+  {$ENDIF}
+  TaktRestoreHardwareFPUState(CustomState);
+  Output^.ExpectedState := TaktReadHardwareFPUState;
+
+  // First C ABI call on this raw pthread triggers FPC HookThread/InitThread.
+  Model := TaktCABIModelLoadReference;
+  TaktCABIModelFree(Model);
+
+  Output^.ObservedState := TaktReadHardwareFPUState;
+  TaktRestoreHardwareFPUState(OriginalState);
+  Result := nil;
+end;
+{$ENDIF}
+
+procedure TCABISuite.TestHardwareFPUStatePreservedOnForeignThread;
 var
   OriginalState: TTaktFPUState;
   MaskedState: TTaktFPUState;
-  Model: PTaktModelHandle;
+  {$IFDEF UNIX}
+  ThreadHandle: pthread_t;
+  ThreadResult: TForeignThreadResult;
+  CreateStatus: Integer;
+  {$ENDIF}
 begin
   OriginalState := TaktReadHardwareFPUState;
   try
-    // Verify FPU state is preserved across Metal availability check and C ABI
-    // calls both with current state and with traps masked (simulating a C/Python
-    // host).
     TTaktMetalContext.IsAvailable;
     Expect<Boolean>(TaktReadHardwareFPUState = OriginalState).ToBe(True);
 
@@ -238,14 +289,19 @@ begin
     MaskedState := TaktReadHardwareFPUState;
     TTaktMetalContext.IsAvailable;
     Expect<Boolean>(TaktReadHardwareFPUState = MaskedState).ToBe(True);
-
-    Model := TaktCABIModelLoadReference;
-    Expect<Boolean>(TaktReadHardwareFPUState = MaskedState).ToBe(True);
-    TaktCABIModelFree(Model);
-    Expect<Boolean>(TaktReadHardwareFPUState = MaskedState).ToBe(True);
   finally
     TaktRestoreHardwareFPUState(OriginalState);
   end;
+
+  {$IFDEF UNIX}
+  ThreadResult := Default(TForeignThreadResult);
+  CreateStatus := pthread_create(@ThreadHandle, nil, @ForeignPThreadEntry,
+    @ThreadResult);
+  Expect<Integer>(CreateStatus).ToBe(0);
+  Expect<Integer>(pthread_join(ThreadHandle, nil)).ToBe(0);
+  Expect<Boolean>(ThreadResult.ObservedState = ThreadResult.ExpectedState)
+    .ToBe(True);
+  {$ENDIF}
 end;
 
 procedure TCABISuite.SetupTests;
@@ -256,8 +312,8 @@ begin
     TestBatchDecideAndUnloadHandling);
   Test('C ABI validates NULL and invalid arguments via takt_last_error',
     TestNullAndInvalidArgumentsSetAndClearLastError);
-  Test('Hardware FPU control state is preserved across Metal and C ABI calls',
-    TestHardwareFPUStatePreservedAcrossCalls);
+  Test('Hardware FPU control state is preserved on raw foreign threads',
+    TestHardwareFPUStatePreservedOnForeignThread);
 end;
 
 begin

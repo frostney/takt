@@ -4,6 +4,9 @@ unit Takt.Engine;
 
 interface
 
+const
+  TAKT_VERSION = '0.1.0';
+
 type
   TDoubleArray = array of Double;
 

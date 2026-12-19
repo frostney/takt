@@ -13,7 +13,6 @@ uses
   Takt.Reference;
 
 const
-  TAKT_VERSION = '0.1.0';
   LAYA_DEFAULT_FILENAME = 'Laya-Q8_0.gguf';
   LAYA_DEFAULT_URL =
     'https://huggingface.co/ggml-org/Laya-GGUF/resolve/main/Laya-Q8_0.gguf';
