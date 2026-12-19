@@ -11,7 +11,28 @@ uses
   TestingPascalLibrary;
 
 type
+  ESimulatedBackendFailure = class(Exception);
+
+  TNeverCalledStubEngine = class(TInterfacedObject, IDecisionEngine)
+  private
+    FWasCalled: Boolean;
+  public
+    function ModelInfo: TTaktModelInfo;
+    function Decide(const AState: UTF8String;
+      const AQuestions: TTaktQuestionArray): TTaktDecisionResult;
+    function DecideBatch(const AItems: TTaktBatchItemArray): TTaktBatchResult;
+    property WasCalled: Boolean read FWasCalled;
+  end;
+
   TFailingStubEngine = class(TInterfacedObject, IDecisionEngine)
+  public
+    function ModelInfo: TTaktModelInfo;
+    function Decide(const AState: UTF8String;
+      const AQuestions: TTaktQuestionArray): TTaktDecisionResult;
+    function DecideBatch(const AItems: TTaktBatchItemArray): TTaktBatchResult;
+  end;
+
+  TRaisingStubEngine = class(TInterfacedObject, IDecisionEngine)
   public
     function ModelInfo: TTaktModelInfo;
     function Decide(const AState: UTF8String;
@@ -22,14 +43,35 @@ type
   TGocciaBudgetSuite = class(TTestSuite)
   private
     function MakeCategoryQuestions: TTaktQuestionArray;
+    procedure ExpectInvalidLimitsOnCreate(const ALimits: TTaktGocciaLimits);
     procedure TestDefaultAndStrictPresetsAndValidation;
     procedure TestCallBudgetEnforcementAndReset;
     procedure TestPayloadAndQuestionLimitsAndExactBoundaries;
     procedure TestBatchPolicyAtomicValidationAndRaiseBridge;
-    procedure TestFailedInnerEngineCallStillChargesBudget;
+    procedure TestFailedAndRaisingInnerEngineStillChargesBudget;
   public
     procedure SetupTests; override;
   end;
+
+function TNeverCalledStubEngine.ModelInfo: TTaktModelInfo;
+begin
+  Result := Default(TTaktModelInfo);
+  Result.Name := 'never-called-stub';
+end;
+
+function TNeverCalledStubEngine.Decide(const AState: UTF8String;
+  const AQuestions: TTaktQuestionArray): TTaktDecisionResult;
+begin
+  FWasCalled := True;
+  Result := TaktDecisionError('never-called-stub', 'must not be invoked');
+end;
+
+function TNeverCalledStubEngine.DecideBatch(
+  const AItems: TTaktBatchItemArray): TTaktBatchResult;
+begin
+  FWasCalled := True;
+  Result := TaktBatchError('must not be invoked');
+end;
 
 function TFailingStubEngine.ModelInfo: TTaktModelInfo;
 begin
@@ -49,6 +91,24 @@ begin
   Result := TaktBatchError('simulated batch backend error');
 end;
 
+function TRaisingStubEngine.ModelInfo: TTaktModelInfo;
+begin
+  Result := Default(TTaktModelInfo);
+  Result.Name := 'raising-stub';
+end;
+
+function TRaisingStubEngine.Decide(const AState: UTF8String;
+  const AQuestions: TTaktQuestionArray): TTaktDecisionResult;
+begin
+  raise ESimulatedBackendFailure.Create('simulated decide exception');
+end;
+
+function TRaisingStubEngine.DecideBatch(
+  const AItems: TTaktBatchItemArray): TTaktBatchResult;
+begin
+  raise ESimulatedBackendFailure.Create('simulated batch exception');
+end;
+
 function TGocciaBudgetSuite.MakeCategoryQuestions: TTaktQuestionArray;
 begin
   SetLength(Result, 1);
@@ -56,6 +116,25 @@ begin
     TaktCreateOption('finance', 'invoices, receipts, tax forms'),
     TaktCreateOption('personal', 'family photos, travel notes')
   ]);
+end;
+
+procedure TGocciaBudgetSuite.ExpectInvalidLimitsOnCreate(
+  const ALimits: TTaktGocciaLimits);
+var
+  Model: ITaktModel;
+  Budget: TTaktGocciaBudgetedEngine;
+  Raised: Boolean;
+begin
+  Model := TTaktReferenceModel.Create;
+  Raised := False;
+  try
+    Budget := TTaktGocciaBudgetedEngine.Create(Model.CreateEngine, ALimits);
+    Budget.Free;
+  except
+    on ETaktGocciaInvalidLimitsError do
+      Raised := True;
+  end;
+  Expect<Boolean>(Raised).ToBe(True);
 end;
 
 procedure TGocciaBudgetSuite.TestDefaultAndStrictPresetsAndValidation;
@@ -89,27 +168,35 @@ begin
   TaktValidateGocciaLimits(DefaultLimits);
   TaktValidateGocciaLimits(StrictLimits);
 
+  // Verify every invalid limit field is rejected by TTaktGocciaBudgetedEngine.Create.
   InvalidLimits := DefaultLimits;
   InvalidLimits.MaxCalls := 0;
-  Raised := False;
-  try
-    TaktValidateGocciaLimits(InvalidLimits);
-  except
-    on ETaktGocciaInvalidLimitsError do
-      Raised := True;
-  end;
-  Expect<Boolean>(Raised).ToBe(True);
+  ExpectInvalidLimitsOnCreate(InvalidLimits);
+
+  InvalidLimits := DefaultLimits;
+  InvalidLimits.MaxStateBytes := 0;
+  ExpectInvalidLimitsOnCreate(InvalidLimits);
+
+  InvalidLimits := DefaultLimits;
+  InvalidLimits.MaxQuestions := 0;
+  ExpectInvalidLimitsOnCreate(InvalidLimits);
 
   InvalidLimits := DefaultLimits;
   InvalidLimits.MaxOptionsPerQuestion := 1;
-  Raised := False;
-  try
-    TaktValidateGocciaLimits(InvalidLimits);
-  except
-    on ETaktGocciaInvalidLimitsError do
-      Raised := True;
-  end;
-  Expect<Boolean>(Raised).ToBe(True);
+  ExpectInvalidLimitsOnCreate(InvalidLimits);
+
+  InvalidLimits := DefaultLimits;
+  InvalidLimits.MaxInstructionsBytes := 0;
+  ExpectInvalidLimitsOnCreate(InvalidLimits);
+
+  InvalidLimits := DefaultLimits;
+  InvalidLimits.MaxOptionBytes := 0;
+  ExpectInvalidLimitsOnCreate(InvalidLimits);
+
+  InvalidLimits := DefaultLimits;
+  InvalidLimits.AllowBatch := True;
+  InvalidLimits.MaxBatchItems := 0;
+  ExpectInvalidLimitsOnCreate(InvalidLimits);
 
   Raised := False;
   try
@@ -127,8 +214,7 @@ var
   Model: ITaktModel;
   Inner: IDecisionEngine;
   Limits: TTaktGocciaLimits;
-  Budget: TTaktGocciaBudgetedEngine;
-  Engine: IDecisionEngine;
+  Budget: ITaktGocciaBudgetedEngine;
   Questions: TTaktQuestionArray;
   Decision: TTaktDecisionResult;
   Raised: Boolean;
@@ -139,14 +225,13 @@ begin
   Limits.MaxCalls := 2;
 
   Budget := TTaktGocciaBudgetedEngine.Create(Inner, Limits);
-  Engine := Budget;
   Questions := MakeCategoryQuestions;
 
   Expect<Integer>(Budget.CallsUsed).ToBe(0);
   Expect<Integer>(Budget.RemainingCalls).ToBe(2);
-  Expect<string>(string(Engine.ModelInfo.Name)).ToBe('takt-reference');
+  Expect<string>(string(Budget.ModelInfo.Name)).ToBe('takt-reference');
 
-  Decision := Engine.Decide('invoice receipt tax total', Questions);
+  Decision := Budget.Decide('invoice receipt tax total', Questions);
   Expect<Boolean>(Decision.Ok).ToBe(True);
   Expect<Integer>(Budget.CallsUsed).ToBe(1);
   Expect<Integer>(Budget.RemainingCalls).ToBe(1);
@@ -157,7 +242,7 @@ begin
   Expect<Integer>(Budget.RemainingCalls).ToBe(0);
 
   // Non-throwing IDecisionEngine path returns Ok=False.
-  Decision := Engine.Decide('third call blocked', Questions);
+  Decision := Budget.Decide('third call blocked', Questions);
   Expect<Boolean>(Decision.Ok).ToBe(False);
   Expect<Boolean>(Pos('budget exhausted', string(Decision.ErrorMessage)) > 0)
     .ToBe(True);
@@ -177,7 +262,7 @@ begin
   Budget.ResetCallCount;
   Expect<Integer>(Budget.CallsUsed).ToBe(0);
   Expect<Integer>(Budget.RemainingCalls).ToBe(2);
-  Decision := Engine.Decide('invoice receipt', Questions);
+  Decision := Budget.Decide('invoice receipt', Questions);
   Expect<Boolean>(Decision.Ok).ToBe(True);
   Expect<Integer>(Budget.CallsUsed).ToBe(1);
 end;
@@ -186,10 +271,10 @@ procedure TGocciaBudgetSuite.TestPayloadAndQuestionLimitsAndExactBoundaries;
 var
   Model: ITaktModel;
   Limits: TTaktGocciaLimits;
-  Budget: TTaktGocciaBudgetedEngine;
-  Engine: IDecisionEngine;
+  Budget: ITaktGocciaBudgetedEngine;
   Questions: TTaktQuestionArray;
   Decision: TTaktDecisionResult;
+  ValidationRaised: Boolean;
 begin
   Model := TTaktReferenceModel.Create;
   Limits := TTaktGocciaLimits.Default;
@@ -201,7 +286,6 @@ begin
   Limits.MaxOptionBytes := 20;
 
   Budget := TTaktGocciaBudgetedEngine.Create(Model.CreateEngine, Limits);
-  Engine := Budget;
   SetLength(Questions, 1);
   Questions[0] := TaktCreateChoiceQuestion('cat', 'Pick category', [
     TaktCreateOption('fin', 'tax'),
@@ -209,14 +293,14 @@ begin
   ]);
 
   // Oversized state rejected without burning quota.
-  Decision := Engine.Decide(UTF8String(StringOfChar('s', 17)), Questions);
+  Decision := Budget.Decide(UTF8String(StringOfChar('s', 17)), Questions);
   Expect<Boolean>(Decision.Ok).ToBe(False);
   Expect<Integer>(Budget.CallsUsed).ToBe(0);
 
   // Too many questions rejected without burning quota.
   SetLength(Questions, 2);
   Questions[1] := TaktCreateNoulQuestion('urgent', 'Urgent?');
-  Decision := Engine.Decide('invoice', Questions);
+  Decision := Budget.Decide('invoice', Questions);
   Expect<Boolean>(Decision.Ok).ToBe(False);
   Expect<Integer>(Budget.CallsUsed).ToBe(0);
 
@@ -227,7 +311,7 @@ begin
       TaktCreateOption('a', 'one'),
       TaktCreateOption('b', 'two')
     ]);
-  Decision := Engine.Decide('invoice', Questions);
+  Decision := Budget.Decide('invoice', Questions);
   Expect<Boolean>(Decision.Ok).ToBe(False);
   Expect<Boolean>(Pos('instructions length', string(Decision.ErrorMessage)) > 0)
     .ToBe(True);
@@ -239,7 +323,7 @@ begin
     TaktCreateOption('b', 'two'),
     TaktCreateOption('c', 'three')
   ]);
-  Decision := Engine.Decide('invoice', Questions);
+  Decision := Budget.Decide('invoice', Questions);
   Expect<Boolean>(Decision.Ok).ToBe(False);
   Expect<Integer>(Budget.CallsUsed).ToBe(0);
 
@@ -248,8 +332,22 @@ begin
     TaktCreateOption('a', UTF8String(StringOfChar('x', 20))),
     TaktCreateOption('b', 'ok')
   ]);
-  Decision := Engine.Decide('invoice', Questions);
+  Decision := Budget.Decide('invoice', Questions);
   Expect<Boolean>(Decision.Ok).ToBe(False);
+  Expect<Integer>(Budget.CallsUsed).ToBe(0);
+
+  // Schema error raises ETaktGocciaValidationError (distinct from budget error).
+  Questions[0] := TaktCreateChoiceQuestion('cat', 'Pick', [
+    TaktCreateOption('only-one', 'not enough')
+  ]);
+  ValidationRaised := False;
+  try
+    Budget.ExecuteDecideOrRaise('invoice', Questions);
+  except
+    on ETaktGocciaValidationError do
+      ValidationRaised := True;
+  end;
+  Expect<Boolean>(ValidationRaised).ToBe(True);
   Expect<Integer>(Budget.CallsUsed).ToBe(0);
 
   // Exact inclusive boundary across state (16), instructions (24), and option
@@ -259,7 +357,7 @@ begin
       TaktCreateOption('a', UTF8String(StringOfChar('x', 19))),
       TaktCreateOption('b', 'ok')
     ]);
-  Decision := Engine.Decide(UTF8String(StringOfChar('s', 16)), Questions);
+  Decision := Budget.Decide(UTF8String(StringOfChar('s', 16)), Questions);
   Expect<Boolean>(Decision.Ok).ToBe(True);
   Expect<Integer>(Budget.CallsUsed).ToBe(1);
 end;
@@ -267,9 +365,10 @@ end;
 procedure TGocciaBudgetSuite.TestBatchPolicyAtomicValidationAndRaiseBridge;
 var
   Model: ITaktModel;
+  NeverCalled: TNeverCalledStubEngine;
+  NeverCalledRef: IDecisionEngine;
   Limits: TTaktGocciaLimits;
-  Budget: TTaktGocciaBudgetedEngine;
-  Engine: IDecisionEngine;
+  Budget: ITaktGocciaBudgetedEngine;
   Items: TTaktBatchItemArray;
   EmptyItems: TTaktBatchItemArray;
   BatchResult: TTaktBatchResult;
@@ -279,15 +378,22 @@ begin
   Model := TTaktReferenceModel.Create;
   Questions := MakeCategoryQuestions;
 
-  // Strict preset disables batching on both DecideBatch and ExecuteBatchOrRaise.
-  Budget := TTaktGocciaBudgetedEngine.Create(Model.CreateEngine,
-    TTaktGocciaLimits.Strict);
-  Engine := Budget;
+  // Test AllowBatch=False with Default MaxBatchItems=16 against a never-called
+  // stub so MaxBatchItems=0 cannot mask the AllowBatch check.
+  NeverCalled := TNeverCalledStubEngine.Create;
+  NeverCalledRef := NeverCalled;
+  Limits := TTaktGocciaLimits.Default;
+  Limits.AllowBatch := False;
+  Budget := TTaktGocciaBudgetedEngine.Create(NeverCalledRef, Limits);
+
   SetLength(Items, 1);
   Items[0].State := 'invoice';
   Items[0].Questions := Questions;
-  BatchResult := Engine.DecideBatch(Items);
+  BatchResult := Budget.DecideBatch(Items);
   Expect<Boolean>(BatchResult.Ok).ToBe(False);
+  Expect<Boolean>(Pos('disabled by host policy',
+    string(BatchResult.ErrorMessage)) > 0).ToBe(True);
+  Expect<Boolean>(NeverCalled.WasCalled).ToBe(False);
   Expect<Integer>(Budget.CallsUsed).ToBe(0);
 
   Raised := False;
@@ -298,7 +404,28 @@ begin
       Raised := True;
   end;
   Expect<Boolean>(Raised).ToBe(True);
-  Expect<Integer>(Budget.CallsUsed).ToBe(0);
+  Expect<Boolean>(NeverCalled.WasCalled).ToBe(False);
+
+  // Test empty batch against NeverCalled stub to prove wrapper catches it
+  // before reaching the inner engine (raises ETaktGocciaValidationError).
+  Budget := TTaktGocciaBudgetedEngine.Create(NeverCalledRef,
+    TTaktGocciaLimits.Default);
+  EmptyItems := nil;
+  BatchResult := Budget.DecideBatch(EmptyItems);
+  Expect<Boolean>(BatchResult.Ok).ToBe(False);
+  Expect<Boolean>(Pos('at least one item',
+    string(BatchResult.ErrorMessage)) > 0).ToBe(True);
+  Expect<Boolean>(NeverCalled.WasCalled).ToBe(False);
+
+  Raised := False;
+  try
+    Budget.ExecuteBatchOrRaise(EmptyItems);
+  except
+    on ETaktGocciaValidationError do
+      Raised := True;
+  end;
+  Expect<Boolean>(Raised).ToBe(True);
+  Expect<Boolean>(NeverCalled.WasCalled).ToBe(False);
 
   // Batch enabled with MaxCalls=3, MaxBatchItems=2, MaxStateBytes=16.
   Limits := TTaktGocciaLimits.Default;
@@ -306,13 +433,6 @@ begin
   Limits.MaxBatchItems := 2;
   Limits.MaxStateBytes := 16;
   Budget := TTaktGocciaBudgetedEngine.Create(Model.CreateEngine, Limits);
-  Engine := Budget;
-
-  // Empty batch rejected without burning calls.
-  EmptyItems := nil;
-  BatchResult := Engine.DecideBatch(EmptyItems);
-  Expect<Boolean>(BatchResult.Ok).ToBe(False);
-  Expect<Integer>(Budget.CallsUsed).ToBe(0);
 
   // Exceeding MaxBatchItems (3 > 2) rejected without burning calls.
   SetLength(Items, 3);
@@ -322,8 +442,10 @@ begin
   Items[1].Questions := Questions;
   Items[2].State := 'c';
   Items[2].Questions := Questions;
-  BatchResult := Engine.DecideBatch(Items);
+  BatchResult := Budget.DecideBatch(Items);
   Expect<Boolean>(BatchResult.Ok).ToBe(False);
+  Expect<Boolean>(Pos('Batch item count 3 exceeds limit of 2',
+    string(BatchResult.ErrorMessage)) > 0).ToBe(True);
   Expect<Integer>(Budget.CallsUsed).ToBe(0);
 
   // Item 1 fails validation -> entire batch rejected atomically (0 calls used).
@@ -332,7 +454,7 @@ begin
   Items[0].Questions := Questions;
   Items[1].State := 'this second item exceeds sixteen bytes';
   Items[1].Questions := Questions;
-  BatchResult := Engine.DecideBatch(Items);
+  BatchResult := Budget.DecideBatch(Items);
   Expect<Boolean>(BatchResult.Ok).ToBe(False);
   Expect<Integer>(Budget.CallsUsed).ToBe(0);
 
@@ -363,38 +485,71 @@ begin
   Expect<Integer>(Budget.RemainingCalls).ToBe(0);
 end;
 
-procedure TGocciaBudgetSuite.TestFailedInnerEngineCallStillChargesBudget;
+procedure TGocciaBudgetSuite.TestFailedAndRaisingInnerEngineStillChargesBudget;
 var
   Limits: TTaktGocciaLimits;
-  Budget: TTaktGocciaBudgetedEngine;
-  Engine: IDecisionEngine;
+  Budget: ITaktGocciaBudgetedEngine;
   Questions: TTaktQuestionArray;
+  Items: TTaktBatchItemArray;
   Decision: TTaktDecisionResult;
+  BatchResult: TTaktBatchResult;
+  Raised: Boolean;
 begin
   Limits := TTaktGocciaLimits.Default;
-  Limits.MaxCalls := 2;
-  Budget := TTaktGocciaBudgetedEngine.Create(TFailingStubEngine.Create, Limits);
-  Engine := Budget;
+  Limits.MaxCalls := 5;
   Questions := MakeCategoryQuestions;
+  SetLength(Items, 2);
+  Items[0].State := 'a';
+  Items[0].Questions := Questions;
+  Items[1].State := 'b';
+  Items[1].Questions := Questions;
 
-  Decision := Engine.Decide('invoice', Questions);
+  // Failing stub (Ok=False): both Decide and DecideBatch charge calls.
+  Budget := TTaktGocciaBudgetedEngine.Create(TFailingStubEngine.Create, Limits);
+  Decision := Budget.Decide('invoice', Questions);
   Expect<Boolean>(Decision.Ok).ToBe(False);
   Expect<Integer>(Budget.CallsUsed).ToBe(1);
-  Expect<Integer>(Budget.RemainingCalls).ToBe(1);
+
+  BatchResult := Budget.DecideBatch(Items);
+  Expect<Boolean>(BatchResult.Ok).ToBe(False);
+  Expect<Integer>(Budget.CallsUsed).ToBe(3);
+
+  // Raising stub: calls are charged BEFORE invoking inner engine, so raising
+  // still consumes quota on both Decide and DecideBatch.
+  Budget := TTaktGocciaBudgetedEngine.Create(TRaisingStubEngine.Create, Limits);
+  Raised := False;
+  try
+    Budget.ExecuteDecideOrRaise('invoice', Questions);
+  except
+    on ESimulatedBackendFailure do
+      Raised := True;
+  end;
+  Expect<Boolean>(Raised).ToBe(True);
+  Expect<Integer>(Budget.CallsUsed).ToBe(1);
+
+  Raised := False;
+  try
+    Budget.ExecuteBatchOrRaise(Items);
+  except
+    on ESimulatedBackendFailure do
+      Raised := True;
+  end;
+  Expect<Boolean>(Raised).ToBe(True);
+  Expect<Integer>(Budget.CallsUsed).ToBe(3);
 end;
 
 procedure TGocciaBudgetSuite.SetupTests;
 begin
-  Test('Default/Strict presets and limit validation',
+  Test('Default/Strict presets and exhaustive limit validation',
     TestDefaultAndStrictPresetsAndValidation);
   Test('Call budget enforcement, raising bridge, and reset',
     TestCallBudgetEnforcementAndReset);
-  Test('Payload/question limits and exact inclusive boundaries',
+  Test('Payload/question limits, schema split, and exact inclusive boundaries',
     TestPayloadAndQuestionLimitsAndExactBoundaries);
-  Test('Batch policy, atomic validation, and ExecuteBatchOrRaise',
+  Test('Batch policy, never-called guard, atomic validation, and ExecuteBatchOrRaise',
     TestBatchPolicyAtomicValidationAndRaiseBridge);
-  Test('Failed inner engine calls still count toward call budget',
-    TestFailedInnerEngineCallStillChargesBudget);
+  Test('Failed and raising inner engine calls still count toward call budget',
+    TestFailedAndRaisingInnerEngineStillChargesBudget);
 end;
 
 begin

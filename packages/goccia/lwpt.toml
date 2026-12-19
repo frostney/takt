@@ -7,7 +7,7 @@
 [package]
 name = "takt-goccia"
 version = "0.1.0"
-units = ["source/units"]
+units = ["source/units", "tests"]
 
 [health]
 max-file-cyclomatic = 120

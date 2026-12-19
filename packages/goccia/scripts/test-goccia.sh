@@ -105,6 +105,7 @@ run_build_mode() {
     -Fu"${GOCCIA_DIR}/source/shared" \
     -Fu"${GOCCIA_DIR}/source/generated" \
     -Fi"${ROOT_DIR}/source/units" \
+    -Fi"${ROOT_DIR}/packages/goccia/source/units" \
     -Fi"${TMP_DIR}/snapshot" \
     -Fi"${GEN_DIR}" \
     -Fi"${GOCCIA_DIR}/source/engine" \

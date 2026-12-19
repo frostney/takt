@@ -147,12 +147,7 @@ begin
         AErrorMessage) then
         Exit(False);
       if AQuestion.Kind = tqkScore then
-        for I := 0 to High(AQuestion.Options) do
-          if AQuestion.Options[I].Description = '' then
-          begin
-            AQuestion.Options[I].Description := AQuestion.Options[I].Key;
-            AQuestion.Options[I].Key := UTF8String(IntToStr(I));
-          end;
+        TaktNormalizeScoreOptions(AQuestion.Options);
     end
     else if OptionsNode is TJSONObject then
       ParseOptionsObject(TJSONObject(OptionsNode), AQuestion.Options)

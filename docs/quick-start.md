@@ -35,9 +35,7 @@ Core `takt` has zero third-party runtime dependencies. Hosts embedding `GocciaSc
 ```sh
 # Standalone budget enforcement unit suite (also run by root `lwpt test` in CI):
 lwpt test packages/goccia/source/units/Takt.Goccia.Budget.Test.pas
-# Subpackage formatting, complexity, and duplication gates:
-(cd packages/goccia && lwpt format --check && lwpt health && lwpt duplication)
-# Live GocciaScript integration smoke test (dev + prod, host:takt module + frozen global + GC stress):
+# Live GocciaScript integration smoke test (dev + prod, host:takt module + frozen global + GCStress):
 bash packages/goccia/scripts/test-goccia.sh --goccia-dir /path/to/GocciaScript
 ```
 
@@ -78,11 +76,14 @@ python3 tests/parity-llama-server.py \
 
 ## Verification gates
 
+See [docs/tooling.md](tooling.md) for the authoritative gate list (root + `packages/goccia`):
+
 ```sh
 lwpt format --check
 lwpt health
 lwpt duplication
 lwpt agents --check
+(cd packages/goccia && lwpt format --check && lwpt health && lwpt duplication)
 ```
 
 ## Pre-commit hooks

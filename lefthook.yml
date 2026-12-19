@@ -12,8 +12,9 @@ pre-commit:
         lwpt format failed. Inspect the output above or install lwpt (see docs/quick-start.md).
 
     format-goccia:
-      glob: "packages/goccia/**/*.{pas,inc,dpr,toml}"
-      run: cd packages/goccia && ${TAKT_LWPT:-lwpt} format
+      root: "packages/goccia/"
+      glob: "*.{pas,inc,dpr,toml}"
+      run: ${TAKT_LWPT:-lwpt} format
       stage_fixed: true
       fail_text: |
         packages/goccia lwpt format failed. Run (cd packages/goccia && lwpt format).

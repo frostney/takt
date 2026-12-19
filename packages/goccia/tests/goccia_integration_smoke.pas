@@ -7,8 +7,8 @@ uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
   SysUtils,
 
+  Goccia.Core,
   Goccia.Embed,
-  Goccia.Engine,
 
   Takt.Engine,
   Takt.Goccia,
@@ -33,9 +33,10 @@ var
   HostA: TTaktGocciaHost;
   HostB: TTaktGocciaHost;
   Engine: TGocciaEngine;
-  Err: UnicodeString;
+  ErrorMessage: UnicodeString;
   RunResult: TGocciaRunResult;
-  PrevNursery: SizeInt;
+  PreviousStress: Boolean;
+  PreviousVerify: Boolean;
   Stats: TGocciaMemoryStats;
 begin
   Model := TTaktReferenceModel.Create;
@@ -54,7 +55,8 @@ begin
       Engine.Bare := True;
       Engine.SourceKind := gskModule;
       Engine.ResultForm := grfString;
-      Check(HostA.RegisterModule(Engine, Err), 'RegisterModule failed: ' + Err);
+      Check(HostA.RegisterModule(Engine, ErrorMessage),
+        'RegisterModule failed: ' + ErrorMessage);
 
       RunResult := Engine.Run('smoke.mjs',
         'import * as takt from "host:takt";' + LineEnding +
@@ -81,11 +83,15 @@ begin
         'if (!b.ok || b.results.length !== 2 || callsUsed() !== 3 || remainingCalls() !== 1) throw new Error("bad batch accounting");' + LineEnding +
         'let typeErr = ""; try { decide(123, {}); } catch (e) { typeErr = e.name; }' + LineEnding +
         'if (typeErr !== "TypeError" || remainingCalls() !== 1) throw new Error("expected TypeError without burning call: " + typeErr);' + LineEnding +
-        'let missingInstr = ""; try { decide("ok", [{ type: "choice", options: ["a", "b"] }]); } catch (e) { missingInstr = e.name; }' + LineEnding +
+        'let missingId = ""; try { decide("ok", [{ type: "choice", instructions: "Pick", options: ["a", "b"] }]); } catch (e) { missingId = e.name; }' + LineEnding +
+        'if (missingId !== "TypeError" || remainingCalls() !== 1) throw new Error("expected TypeError for missing array question id: " + missingId);' + LineEnding +
+        'let missingInstr = ""; try { decide("ok", [{ id: "q", type: "choice", options: ["a", "b"] }]); } catch (e) { missingInstr = e.name; }' + LineEnding +
         'if (missingInstr !== "TypeError" || remainingCalls() !== 1) throw new Error("expected TypeError for missing instructions: " + missingInstr);' + LineEnding +
-        'let rangeErr = ""; try { decide("x".repeat(200), [{ type: "choice", instructions: "Pick", options: ["a", "b"] }]); } catch (e) { rangeErr = e.name; }' + LineEnding +
+        'let schemaErr = ""; try { decide("ok", [{ id: "q", type: "choice", instructions: "Pick", options: ["only-one"] }]); } catch (e) { schemaErr = e.name; }' + LineEnding +
+        'if (schemaErr !== "TypeError" || remainingCalls() !== 1) throw new Error("expected TypeError for schema error: " + schemaErr);' + LineEnding +
+        'let rangeErr = ""; try { decide("x".repeat(200), [{ id: "q", type: "choice", instructions: "Pick", options: ["a", "b"] }]); } catch (e) { rangeErr = e.name; }' + LineEnding +
         'if (rangeErr !== "RangeError" || remainingCalls() !== 1) throw new Error("expected RangeError on oversized state: " + rangeErr);' + LineEnding +
-        'let batchOverflow = ""; try { decideBatch([{ state: "a", questions: [{ type: "choice", instructions: "Pick", options: ["a", "b"] }] }, { state: "b", questions: [{ type: "choice", instructions: "Pick", options: ["a", "b"] }] }]); } catch (e) { batchOverflow = e.name; }' + LineEnding +
+        'let batchOverflow = ""; try { decideBatch([{ state: "a", questions: [{ id: "q", type: "choice", instructions: "Pick", options: ["a", "b"] }] }, { state: "b", questions: [{ id: "q", type: "choice", instructions: "Pick", options: ["a", "b"] }] }]); } catch (e) { batchOverflow = e.name; }' + LineEnding +
         'if (batchOverflow !== "RangeError" || remainingCalls() !== 1) throw new Error("expected RangeError on batch budget overflow");' + LineEnding +
         'decide("final call", [{ id: "cat", type: "choice", instructions: "Pick", options: ["finance", "personal"] }]);' + LineEnding +
         'let exhausted = ""; try { decide("over limit", [{ id: "cat", type: "choice", instructions: "Pick", options: ["finance", "personal"] }]); } catch (e) { exhausted = e.name; }' + LineEnding +
@@ -112,7 +118,8 @@ begin
     Engine.Bare := True;
     Engine.SourceKind := gskScript;
     Engine.ResultForm := grfString;
-    Check(HostA.RegisterGlobal(Engine, Err), 'RegisterGlobal failed: ' + Err);
+    Check(HostA.RegisterGlobal(Engine, ErrorMessage),
+      'RegisterGlobal failed: ' + ErrorMessage);
 
     RunResult := Engine.Run('rules-1.js',
       '"use strict";' + LineEnding +
@@ -121,7 +128,7 @@ begin
       'if (tamperErr !== "TypeError") throw new Error("expected TypeError mutating frozen takt: " + tamperErr);' + LineEnding +
       'let methodTamper = ""; try { takt.decide.extra = 1; } catch (e) { methodTamper = e.name; }' + LineEnding +
       'if (methodTamper !== "TypeError") throw new Error("expected TypeError mutating frozen method: " + methodTamper);' + LineEnding +
-      'let batchErr = ""; try { takt.decideBatch([{ state: "a", questions: [{ type: "choice", instructions: "Pick", options: ["a", "b"] }] }]); } catch (e) { batchErr = e.name; }' + LineEnding +
+      'let batchErr = ""; try { takt.decideBatch([{ state: "a", questions: [{ id: "q", type: "choice", instructions: "Pick", options: ["a", "b"] }] }]); } catch (e) { batchErr = e.name; }' + LineEnding +
       'if (batchErr !== "RangeError") throw new Error("strict preset must disable decideBatch: " + batchErr);' + LineEnding +
       'const staleDecide = takt.decide;' + LineEnding +
       'const r = takt.decide("tax invoice", [{ id: "cat", type: "choice", instructions: "Pick", options: ["finance", "personal"] }]);' + LineEnding +
@@ -160,27 +167,31 @@ begin
     HostA.Free;
   end;
 
-  // 3. Reproducible nursery GC stress: explicitly shrink EngineNurseryBytes to
-  // 32 KiB and assert actual collections occurred while marshaling values.
-  PrevNursery := EngineNurseryBytes;
-  EngineNurseryBytes := 32 * 1024;
+  // 3. Deterministic per-allocation GC stress: force a minor collection and
+  // heap verification on every nursery allocation during bridge execution.
+  Limits := TTaktGocciaLimits.Default;
+  Limits.MaxCalls := 16;
+  HostA := TTaktGocciaHost.Create(DecisionEngine, Limits);
   try
-    Limits := TTaktGocciaLimits.Default;
-    Limits.MaxCalls := 64;
-    HostA := TTaktGocciaHost.Create(DecisionEngine, Limits);
+    Engine := TGocciaEngine.Create;
     try
-      Engine := TGocciaEngine.Create;
-      try
-        Engine.Bare := True;
-        Engine.SourceKind := gskModule;
-        Engine.ResultForm := grfString;
-        Check(HostA.RegisterModule(Engine, Err),
-          'GC stress RegisterModule failed: ' + Err);
+      Engine.Bare := True;
+      Engine.SourceKind := gskModule;
+      Engine.ResultForm := grfString;
+      Check(HostA.RegisterModule(Engine, ErrorMessage),
+        'GC stress RegisterModule failed: ' + ErrorMessage);
 
+      PreviousStress := GCStress;
+      PreviousVerify := GCVerify;
+      GCStress := True;
+      GCVerify := True;
+      try
         RunResult := Engine.Run('gc-stress.mjs',
-          'import { decide, decideBatch } from "host:takt";' + LineEnding +
-          'const ok = Array.from({ length: 20 }, (_, i) => i).reduce((acc, i) => {' + LineEnding +
-          '  const r = decide("invoice receipt tax " + String(i) + " " + "x".repeat(64), {' + LineEnding +
+          'import { decide, decideBatch, modelInfo, limits } from "host:takt";' + LineEnding +
+          'const info = modelInfo();' + LineEnding +
+          'const lim = limits();' + LineEnding +
+          'const ok = Array.from({ length: 3 }, (_, i) => i).reduce((acc, i) => {' + LineEnding +
+          '  const r = decide("invoice receipt tax " + String(i), {' + LineEnding +
           '    cat: { type: "choice", instructions: "Pick category", options: { finance: "tax invoice", personal: "photos" } },' + LineEnding +
           '    pri: { type: "score", instructions: "Priority", levels: ["low", "med", "high"] }' + LineEnding +
           '  });' + LineEnding +
@@ -190,24 +201,26 @@ begin
           '  { state: "invoice 1", questions: [{ id: "cat", type: "choice", instructions: "Pick", options: ["finance", "personal"] }] },' + LineEnding +
           '  { state: "invoice 2", questions: [{ id: "cat", type: "choice", instructions: "Pick", options: ["finance", "personal"] }] }' + LineEnding +
           ']);' + LineEnding +
-          'if (!b.ok || b.results.length !== 2) throw new Error("batch failed under GC stress");' + LineEnding +
+          'if (!b.ok || b.results.length !== 2 || !info.name || lim.maxCalls !== 16) throw new Error("bridge failed under GCStress");' + LineEnding +
           'String(ok);');
-        Check(RunResult.Ok, 'GC stress run failed: ' + RunResult.ErrorMessage);
-        Check(RunResult.ResultText = '20',
-          'GC stress unexpected ok count: ' + RunResult.ResultText);
-        Stats := Engine.Memory;
-        Check(Stats.Collections > 0,
-          'GC stress did not trigger any nursery collections');
-        WriteLn('GocciaScript GC stress PASS (nursery=32KiB, collections=',
-          Stats.Collections, ')');
       finally
-        Engine.Free;
+        GCStress := PreviousStress;
+        GCVerify := PreviousVerify;
       end;
+      Check(RunResult.Ok, 'GC stress run failed: ' + RunResult.ErrorMessage);
+      Check(RunResult.ResultText = '3',
+        'GC stress unexpected ok count: ' + RunResult.ResultText);
+      Stats := Engine.Memory;
+      Check(Stats.Collections > 50,
+        'Expected >50 per-allocation GCStress collections, got: ' +
+        UnicodeString(IntToStr(Stats.Collections)));
+      WriteLn('GocciaScript GCStress+GCVerify PASS (collections=',
+        Stats.Collections, ')');
     finally
-      HostA.Free;
+      Engine.Free;
     end;
   finally
-    EngineNurseryBytes := PrevNursery;
+    HostA.Free;
   end;
 
   WriteLn('GocciaScript reference integration PASS (host:takt module + frozen global + generation guard)');
@@ -219,7 +232,7 @@ var
   DecisionEngine: IDecisionEngine;
   Host: TTaktGocciaHost;
   Engine: TGocciaEngine;
-  Err: UnicodeString;
+  ErrorMessage: UnicodeString;
   RunResult: TGocciaRunResult;
 begin
   Model := TTaktLayaModel.CreateFromFile(AnsiString(AModelPath), tlbAuto);
@@ -231,7 +244,8 @@ begin
       Engine.Bare := True;
       Engine.SourceKind := gskModule;
       Engine.ResultForm := grfString;
-      Check(Host.RegisterModule(Engine, Err), 'RegisterModule failed: ' + Err);
+      Check(Host.RegisterModule(Engine, ErrorMessage),
+        'RegisterModule failed: ' + ErrorMessage);
 
       RunResult := Engine.Run('live-laya.mjs',
         'import { decide, modelInfo } from "host:takt";' + LineEnding +

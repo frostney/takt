@@ -14,7 +14,7 @@
 - **`Takt.Laya.Metal` & `Takt.Laya`** — specialised `Laya` (`ModernBERT` encoder + 2-layer `DecisionHead` + FP32 CPU `scorer` + temperature calibration) GPU runtime (`A+` scratch dequantization) and unified `ITaktModel` / `IDecisionEngine` implementation (`tlbAuto`, `tlbMetal`, `tlbCPU`).
 - **`source/apps/takt.pas`** — CLI (`info`, `decide`, `bench`, `verify`, `fetch`).
 - **`source/units/Takt.CABI.pas` + `source/apps/libtakt.pas` + `include/takt.h`** — C ABI dynamic library (`libtakt.dylib` on macOS with `@rpath/libtakt.dylib` install name, `libtakt.so` on Linux) exposing opaque handles, thread-local `takt_last_error()`, and UTF-8 JSON request/response (`Decide` + `DecideBatch`).
-- **`packages/goccia/`** — optional `lwpt` subpackage (`Takt.Goccia.Budget` + `Takt.Goccia`) exposing a host-injected `IDecisionEngine` to `GocciaScript` (`Goccia.Embed`) as a `'host:takt'` native module and/or frozen `'takt'` global under explicit call and payload budgets.
+- **`packages/goccia/`** — optional `lwpt` subpackage (`Takt.Goccia.Budget`, `Takt.Goccia.Marshaling`, `Takt.Goccia`) exposing a host-injected `IDecisionEngine` to `GocciaScript` (`Goccia.Embed`) as a `'host:takt'` native module and/or frozen `'takt'` global under explicit call and payload budgets.
 
 ## Ownership & concurrency
 

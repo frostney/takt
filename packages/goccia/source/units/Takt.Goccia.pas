@@ -1,32 +1,12 @@
 unit Takt.Goccia;
 
-{ GocciaScript's engine (Goccia.Embed, Goccia.Core, Goccia.VM) compiles in
-  delphiunicode (string = UnicodeString), while core takt uses delphi
-  (UTF8String). Compile this bridge in delphiunicode and delegate JS/UTF-8
-  value conversion to Takt.Goccia.Marshaling. }
-{$mode delphiunicode}
-{$H+}
-{$modeswitch advancedrecords}
-{$POINTERMATH ON}
-{$IFDEF PRODUCTION}
-  {$optimization autoInline}
-  {$OPTIMIZATION NOFASTMATH}
-  {$overflowchecks off}
-  {$rangechecks off}
-  {$S-}
-  {$OBJECTCHECKS OFF}
-  {$C-}
-{$ELSE}
-  {$overflowchecks on}
-  {$rangechecks on}
-  {$S+}
-  {$OBJECTCHECKS ON}
-  {$C+}
-{$ENDIF}
+{$I Takt.Goccia.Shared.inc}
 
 interface
 
 uses
+  SysUtils,
+
   Takt.Engine,
   Takt.Goccia.Budget,
 
@@ -36,20 +16,25 @@ uses
 const
   TAKT_GOCCIA_DEFAULT_MODULE_SPECIFIER = 'host:takt';
   TAKT_GOCCIA_DEFAULT_GLOBAL_NAME = 'takt';
+  TAKT_GOCCIA_MAX_LIVE_HOSTS = 255;
 
 type
+  ETaktGocciaHostLimitError = class(Exception);
+
   TTaktGocciaHost = class
   private
-    FBudget: TTaktGocciaBudgetedEngine;
-    FBudgetRef: IDecisionEngine;
+    FBudget: ITaktGocciaBudgetedEngine;
     FOwnerThreadId: TThreadID;
     FHandle: UInt32;
     function BuildNativeModule(var AExportList: TValue): Boolean;
     function BuildNamespaceValue(out AValue: TValue): Boolean;
   public
     { Create and register on the same thread that owns the TGocciaEngine.
-      Destroy may run from any thread and immediately invalidates all
-      previously exported callbacks via its generation counter. }
+      Keep this host alive until the engine is destroyed when registered as a
+      native module (per GocciaScript's DefineNativeModule contract). Destroy
+      invalidates all previously exported callbacks via its generation counter
+      while any in-flight callback retains a refcounted interface to the
+      budgeted engine until it returns. }
     constructor Create(const ADecisionEngine: IDecisionEngine;
       const ALimits: TTaktGocciaLimits); overload;
     constructor Create(const ADecisionEngine: IDecisionEngine); overload;
@@ -73,31 +58,30 @@ type
 
     procedure ResetCallCount;
 
-    property Budget: TTaktGocciaBudgetedEngine read FBudget;
+    property Budget: ITaktGocciaBudgetedEngine read FBudget;
   end;
 
 implementation
 
 uses
   SyncObjs,
-  SysUtils,
 
   Takt.Goccia.Marshaling,
 
+  Goccia.EngineFault,
   Goccia.ObjModel,
   Goccia.VM;
 
 const
   // NativeData carries 24 bits: low 8 bits = slot index (1..255),
   // high 16 bits = non-zero generation counter (1..65535).
-  MAX_HOST_SLOTS = 255;
   SLOT_INDEX_MASK = $FF;
   GENERATION_SHIFT = 8;
   MAX_GENERATION = $FFFF;
 
 type
   THostSlot = record
-    Host: TTaktGocciaHost;
+    Budget: ITaktGocciaBudgetedEngine;
     OwnerThreadId: TThreadID;
     Generation: Word;
   end;
@@ -110,7 +94,7 @@ type
 
 var
   HostSlotsLock: TCriticalSection;
-  HostSlots: array[1..MAX_HOST_SLOTS] of THostSlot;
+  HostSlots: array[1..TAKT_GOCCIA_MAX_LIVE_HOSTS] of THostSlot;
 
 function NextGeneration(const ACurrent: Word): Word; inline;
 begin
@@ -120,46 +104,48 @@ begin
     Result := ACurrent + 1;
 end;
 
-function AllocateHostHandle(const AHost: TTaktGocciaHost;
+function AllocateHostHandle(const ABudget: ITaktGocciaBudgetedEngine;
   const AOwnerThreadId: TThreadID): UInt32;
 var
   I: Integer;
-  Gen: Word;
+  Generation: Word;
 begin
   HostSlotsLock.Acquire;
   try
-    for I := 1 to MAX_HOST_SLOTS do
-      if HostSlots[I].Host = nil then
+    for I := 1 to TAKT_GOCCIA_MAX_LIVE_HOSTS do
+      if HostSlots[I].Budget = nil then
       begin
-        Gen := NextGeneration(HostSlots[I].Generation);
-        HostSlots[I].Host := AHost;
+        Generation := NextGeneration(HostSlots[I].Generation);
+        HostSlots[I].Budget := ABudget;
         HostSlots[I].OwnerThreadId := AOwnerThreadId;
-        HostSlots[I].Generation := Gen;
-        Exit((UInt32(Gen) shl GENERATION_SHIFT) or UInt32(I));
+        HostSlots[I].Generation := Generation;
+        Exit((UInt32(Generation) shl GENERATION_SHIFT) or UInt32(I));
       end;
   finally
     HostSlotsLock.Release;
   end;
-  raise Exception.Create('Too many active TTaktGocciaHost instances');
+  raise ETaktGocciaHostLimitError.CreateFmt(
+    'Maximum of %d live TTaktGocciaHost instances exceeded',
+    [TAKT_GOCCIA_MAX_LIVE_HOSTS]);
 end;
 
 procedure ReleaseHostHandle(const AHandle: UInt32;
-  const AHost: TTaktGocciaHost);
+  const ABudget: ITaktGocciaBudgetedEngine);
 var
   SlotIndex: UInt32;
-  ExpectedGen: Word;
+  ExpectedGeneration: Word;
 begin
   SlotIndex := AHandle and SLOT_INDEX_MASK;
-  ExpectedGen := Word((AHandle shr GENERATION_SHIFT) and MAX_GENERATION);
-  if (SlotIndex < 1) or (SlotIndex > MAX_HOST_SLOTS) then
+  ExpectedGeneration := Word((AHandle shr GENERATION_SHIFT) and MAX_GENERATION);
+  if (SlotIndex < 1) or (SlotIndex > TAKT_GOCCIA_MAX_LIVE_HOSTS) then
     Exit;
 
   HostSlotsLock.Acquire;
   try
-    if (HostSlots[SlotIndex].Host = AHost) and
-      (HostSlots[SlotIndex].Generation = ExpectedGen) then
+    if (HostSlots[SlotIndex].Budget = ABudget) and
+      (HostSlots[SlotIndex].Generation = ExpectedGeneration) then
     begin
-      HostSlots[SlotIndex].Host := nil;
+      HostSlots[SlotIndex].Budget := nil;
       HostSlots[SlotIndex].OwnerThreadId := TThreadID(0);
       HostSlots[SlotIndex].Generation :=
         NextGeneration(HostSlots[SlotIndex].Generation);
@@ -169,29 +155,32 @@ begin
   end;
 end;
 
-function LookupCurrentHost(out AHost: TTaktGocciaHost): Boolean;
+function LookupCurrentBudget(out ABudget: ITaktGocciaBudgetedEngine): Boolean;
 var
   SlotIndex: UInt32;
-  ExpectedGen: Word;
+  ExpectedGeneration: Word;
   CurrentThread: TThreadID;
   WrongThread: Boolean;
 begin
-  AHost := nil;
+  ABudget := nil;
   WrongThread := False;
   SlotIndex := NativeData and SLOT_INDEX_MASK;
-  ExpectedGen := Word((NativeData shr GENERATION_SHIFT) and MAX_GENERATION);
+  ExpectedGeneration := Word((NativeData shr GENERATION_SHIFT) and
+    MAX_GENERATION);
   CurrentThread := GetCurrentThreadId;
 
-  if (SlotIndex >= 1) and (SlotIndex <= MAX_HOST_SLOTS) and
-    (ExpectedGen > 0) then
+  if (SlotIndex >= 1) and (SlotIndex <= TAKT_GOCCIA_MAX_LIVE_HOSTS) and
+    (ExpectedGeneration > 0) then
   begin
     HostSlotsLock.Acquire;
     try
-      if (HostSlots[SlotIndex].Host <> nil) and
-        (HostSlots[SlotIndex].Generation = ExpectedGen) then
+      if (HostSlots[SlotIndex].Budget <> nil) and
+        (HostSlots[SlotIndex].Generation = ExpectedGeneration) then
       begin
         if HostSlots[SlotIndex].OwnerThreadId = CurrentThread then
-          AHost := HostSlots[SlotIndex].Host
+          // Copy refcounted interface under lock so concurrent Destroy cannot
+          // free the budgeted engine while this native call is in flight.
+          ABudget := HostSlots[SlotIndex].Budget
         else
           WrongThread := True;
       end;
@@ -203,14 +192,27 @@ begin
   if WrongThread then
     Exit(ThrowTypeError(
       'takt host callback invoked from a different thread than its owner'));
-  if AHost = nil then
+  if ABudget = nil then
     Exit(ThrowTypeError('takt host is no longer attached'));
   Result := True;
 end;
 
+function HandleNativeException(const AException: Exception): Boolean;
+begin
+  if IsEngineFault(AException) then
+    raise AException;
+  if AException is ETaktGocciaValidationError then
+    Exit(ThrowTypeError(TaktUTF8ToUnicode(UTF8String(AException.Message))));
+  if AException is ETaktGocciaBudgetError then
+    Exit(ThrowError('RangeError',
+      TaktUTF8ToUnicode(UTF8String(AException.Message))));
+  Result := ThrowError('Error',
+    TaktUTF8ToUnicode(UTF8String(AException.Message)));
+end;
+
 function NativeDecide(AArgs: PValue; AArgc: Integer; var ARes: TValue): Boolean;
 var
-  Host: TTaktGocciaHost;
+  Budget: ITaktGocciaBudgetedEngine;
   Base: Integer;
   QuestionsSlot: Integer;
   State: UTF8String;
@@ -220,33 +222,29 @@ begin
   Base := TempTop;
   try
     try
-      if not LookupCurrentHost(Host) then
+      if not LookupCurrentBudget(Budget) then
         Exit(False);
       if AArgc < 2 then
         Exit(ThrowTypeError('takt.decide requires (state, questions)'));
 
       if not TaktRequireStringValue(AArgs[1], 'state',
-        Host.Budget.Limits.MaxStateBytes, State) then
+        Budget.Limits.MaxStateBytes, State) then
         Exit(False);
       QuestionsSlot := TempTop;
       PushRoot(AArgs[2]);
-      if not TaktParseQuestionsValue(QuestionsSlot, Host.Budget.Limits,
+      if not TaktParseQuestionsValue(QuestionsSlot, Budget.Limits,
         Questions) then
         Exit(False);
 
-      Decision := Host.Budget.ExecuteDecideOrRaise(State, Questions);
+      Decision := Budget.ExecuteDecideOrRaise(State, Questions);
       if not Decision.Ok then
         Exit(ThrowError('Error', TaktUTF8ToUnicode(Decision.ErrorMessage)));
 
       ARes := TaktBuildDecisionResultValue(Decision);
       Result := True;
     except
-      on E: ETaktGocciaBudgetError do
-        Result := ThrowError('RangeError',
-          TaktUTF8ToUnicode(UTF8String(E.Message)));
       on E: Exception do
-        Result := ThrowError('Error',
-          TaktUTF8ToUnicode(UTF8String(E.Message)));
+        Result := HandleNativeException(E);
     end;
   finally
     PopRoots(TempTop - Base);
@@ -256,7 +254,7 @@ end;
 function NativeDecideBatch(AArgs: PValue; AArgc: Integer;
   var ARes: TValue): Boolean;
 var
-  Host: TTaktGocciaHost;
+  Budget: ITaktGocciaBudgetedEngine;
   Base: Integer;
   ItemsSlot: Integer;
   Items: TTaktBatchItemArray;
@@ -265,35 +263,30 @@ begin
   Base := TempTop;
   try
     try
-      if not LookupCurrentHost(Host) then
+      if not LookupCurrentBudget(Budget) then
         Exit(False);
       if AArgc < 1 then
         Exit(ThrowTypeError('takt.decideBatch requires (items)'));
       if not TaktIsJSArray(AArgs[1]) then
         Exit(ThrowTypeError('items must be an array'));
-      if not Host.Budget.Limits.AllowBatch then
+      if not Budget.Limits.AllowBatch then
         Exit(ThrowError('RangeError',
           'Batch decision calls are disabled by host policy'));
 
       ItemsSlot := TempTop;
       PushRoot(AArgs[1]);
-      if not TaktParseBatchItemsValue(ItemsSlot, Host.Budget.Limits,
-        Items) then
+      if not TaktParseBatchItemsValue(ItemsSlot, Budget.Limits, Items) then
         Exit(False);
 
-      BatchResult := Host.Budget.ExecuteBatchOrRaise(Items);
+      BatchResult := Budget.ExecuteBatchOrRaise(Items);
       if not BatchResult.Ok then
         Exit(ThrowError('Error', TaktUTF8ToUnicode(BatchResult.ErrorMessage)));
 
       ARes := TaktBuildBatchResultValue(BatchResult);
       Result := True;
     except
-      on E: ETaktGocciaBudgetError do
-        Result := ThrowError('RangeError',
-          TaktUTF8ToUnicode(UTF8String(E.Message)));
       on E: Exception do
-        Result := ThrowError('Error',
-          TaktUTF8ToUnicode(UTF8String(E.Message)));
+        Result := HandleNativeException(E);
     end;
   finally
     PopRoots(TempTop - Base);
@@ -303,63 +296,63 @@ end;
 function NativeModelInfo(AArgs: PValue; AArgc: Integer;
   var ARes: TValue): Boolean;
 var
-  Host: TTaktGocciaHost;
+  Budget: ITaktGocciaBudgetedEngine;
 begin
   try
-    if not LookupCurrentHost(Host) then
+    if not LookupCurrentBudget(Budget) then
       Exit(False);
-    ARes := TaktBuildModelInfoValue(Host.Budget.ModelInfo);
+    ARes := TaktBuildModelInfoValue(Budget.ModelInfo);
     Result := True;
   except
     on E: Exception do
-      Result := ThrowError('Error', TaktUTF8ToUnicode(UTF8String(E.Message)));
+      Result := HandleNativeException(E);
   end;
 end;
 
 function NativeLimits(AArgs: PValue; AArgc: Integer; var ARes: TValue): Boolean;
 var
-  Host: TTaktGocciaHost;
+  Budget: ITaktGocciaBudgetedEngine;
 begin
   try
-    if not LookupCurrentHost(Host) then
+    if not LookupCurrentBudget(Budget) then
       Exit(False);
-    ARes := TaktBuildLimitsValue(Host.Budget.Limits);
+    ARes := TaktBuildLimitsValue(Budget.Limits);
     Result := True;
   except
     on E: Exception do
-      Result := ThrowError('Error', TaktUTF8ToUnicode(UTF8String(E.Message)));
+      Result := HandleNativeException(E);
   end;
 end;
 
 function NativeRemainingCalls(AArgs: PValue; AArgc: Integer;
   var ARes: TValue): Boolean;
 var
-  Host: TTaktGocciaHost;
+  Budget: ITaktGocciaBudgetedEngine;
 begin
   try
-    if not LookupCurrentHost(Host) then
+    if not LookupCurrentBudget(Budget) then
       Exit(False);
-    ARes := MkInt(Host.Budget.RemainingCalls);
+    ARes := MkInt(Budget.RemainingCalls);
     Result := True;
   except
     on E: Exception do
-      Result := ThrowError('Error', TaktUTF8ToUnicode(UTF8String(E.Message)));
+      Result := HandleNativeException(E);
   end;
 end;
 
 function NativeCallsUsed(AArgs: PValue; AArgc: Integer;
   var ARes: TValue): Boolean;
 var
-  Host: TTaktGocciaHost;
+  Budget: ITaktGocciaBudgetedEngine;
 begin
   try
-    if not LookupCurrentHost(Host) then
+    if not LookupCurrentBudget(Budget) then
       Exit(False);
-    ARes := MkInt(Host.Budget.CallsUsed);
+    ARes := MkInt(Budget.CallsUsed);
     Result := True;
   except
     on E: Exception do
-      Result := ThrowError('Error', TaktUTF8ToUnicode(UTF8String(E.Message)));
+      Result := HandleNativeException(E);
   end;
 end;
 
@@ -374,22 +367,22 @@ const
   );
 
 function CreateFrozenNativeMethod(const ASpec: TTaktMethodSpec;
-  const AHandle: UInt32; out AFuncVal: TValue): Boolean;
+  const AHandle: UInt32; out AFunctionValue: TValue): Boolean;
 var
-  FnSlot: Integer;
+  FunctionSlot: Integer;
   FrozenOk: Boolean;
 begin
-  AFuncVal := VUndefined;
-  FnSlot := TempTop;
+  AFunctionValue := VUndefined;
+  FunctionSlot := TempTop;
   PushRoot(NewNativeFunctionData(ASpec.Callback, ASpec.Name, ASpec.Arity,
     AHandle));
   try
-    if not SetIntegrityLevel(RootAt(FnSlot), True, FrozenOk) then
+    if not SetIntegrityLevel(RootAt(FunctionSlot), True, FrozenOk) then
       Exit(False);
-    AFuncVal := RootAt(FnSlot);
+    AFunctionValue := RootAt(FunctionSlot);
     Result := FrozenOk;
   finally
-    PopRoots(TempTop - FnSlot);
+    PopRoots(TempTop - FunctionSlot);
   end;
 end;
 
@@ -409,14 +402,22 @@ begin
   end;
 end;
 
+function TakePendingErrorMessage(const AFallback: UnicodeString): UnicodeString;
+begin
+  if Pending <> VUndefined then
+    Result := ValueDisplayText(Pending)
+  else
+    Result := AFallback;
+  Pending := VUndefined;
+end;
+
 constructor TTaktGocciaHost.Create(const ADecisionEngine: IDecisionEngine;
   const ALimits: TTaktGocciaLimits);
 begin
   inherited Create;
   FBudget := TTaktGocciaBudgetedEngine.Create(ADecisionEngine, ALimits);
-  FBudgetRef := FBudget;
   FOwnerThreadId := GetCurrentThreadId;
-  FHandle := AllocateHostHandle(Self, FOwnerThreadId);
+  FHandle := AllocateHostHandle(FBudget, FOwnerThreadId);
 end;
 
 constructor TTaktGocciaHost.Create(const ADecisionEngine: IDecisionEngine);
@@ -426,9 +427,8 @@ end;
 
 destructor TTaktGocciaHost.Destroy;
 begin
-  ReleaseHostHandle(FHandle, Self);
+  ReleaseHostHandle(FHandle, FBudget);
   FHandle := 0;
-  FBudgetRef := nil;
   FBudget := nil;
   inherited Destroy;
 end;
@@ -442,7 +442,7 @@ function TTaktGocciaHost.BuildNativeModule(var AExportList: TValue): Boolean;
 var
   Base: Integer;
   ListSlot: Integer;
-  FnVal: TValue;
+  FunctionValue: TValue;
   I: Integer;
 begin
   Base := TempTop;
@@ -460,17 +460,16 @@ begin
       for I := 0 to High(TAKT_HOST_METHODS) do
       begin
         if not CreateFrozenNativeMethod(TAKT_HOST_METHODS[I], FHandle,
-          FnVal) then
+          FunctionValue) then
           Exit(False);
-        PushModuleExport(ListSlot, TAKT_HOST_METHODS[I].Name, FnVal);
+        PushModuleExport(ListSlot, TAKT_HOST_METHODS[I].Name, FunctionValue);
       end;
 
       AExportList := RootAt(ListSlot);
       Result := True;
     except
       on E: Exception do
-        Result := ThrowError('Error',
-          TaktUTF8ToUnicode(UTF8String(E.Message)));
+        Result := HandleNativeException(E);
     end;
   finally
     PopRoots(TempTop - Base);
@@ -480,29 +479,29 @@ end;
 function TTaktGocciaHost.BuildNamespaceValue(out AValue: TValue): Boolean;
 var
   Base: Integer;
-  ObjSlot: Integer;
-  FnVal: TValue;
+  ObjectSlot: Integer;
+  FunctionValue: TValue;
   FrozenOk: Boolean;
   I: Integer;
 begin
   AValue := VUndefined;
   Base := TempTop;
   try
-    ObjSlot := TempTop;
+    ObjectSlot := TempTop;
     PushRoot(MkPtr(NewPlainObject(ObjectProto, Length(TAKT_HOST_METHODS) + 1)));
 
-    TaktSetOwnStringProp(ObjSlot, 'version', TAKT_VERSION);
+    TaktSetOwnStringProp(ObjectSlot, 'version', TAKT_VERSION);
     for I := 0 to High(TAKT_HOST_METHODS) do
     begin
       if not CreateFrozenNativeMethod(TAKT_HOST_METHODS[I], FHandle,
-        FnVal) then
+        FunctionValue) then
         Exit(False);
-      TaktSetOwnProp(ObjSlot, TAKT_HOST_METHODS[I].Name, FnVal);
+      TaktSetOwnProp(ObjectSlot, TAKT_HOST_METHODS[I].Name, FunctionValue);
     end;
 
-    if not SetIntegrityLevel(RootAt(ObjSlot), True, FrozenOk) then
+    if not SetIntegrityLevel(RootAt(ObjectSlot), True, FrozenOk) then
       Exit(False);
-    AValue := RootAt(ObjSlot);
+    AValue := RootAt(ObjectSlot);
     Result := FrozenOk;
   finally
     PopRoots(TempTop - Base);
@@ -530,7 +529,7 @@ function TTaktGocciaHost.RegisterGlobal(const AEngine: TGocciaEngine;
   out AError: UnicodeString; const AGlobalName: UnicodeString): Boolean;
 var
   Base: Integer;
-  ObjVal: TValue;
+  ObjectValue: TValue;
 begin
   AError := '';
   if not Assigned(AEngine) then
@@ -548,20 +547,31 @@ begin
 
   Base := TempTop;
   try
-    if not BuildNamespaceValue(ObjVal) then
-    begin
-      Pending := VUndefined;
-      AError := 'Failed to construct frozen takt global namespace';
-      Exit(False);
+    try
+      if not BuildNamespaceValue(ObjectValue) then
+      begin
+        AError := TakePendingErrorMessage(
+          'Failed to construct frozen takt global namespace');
+        Exit(False);
+      end;
+      PushRoot(ObjectValue);
+      if not InjectGlobalBinding(AGlobalName, RootAt(Base)) then
+      begin
+        AError := TakePendingErrorMessage(
+          'Failed to inject global binding "' + AGlobalName + '"');
+        Exit(False);
+      end;
+      Result := True;
+    except
+      on E: Exception do
+      begin
+        if IsEngineFault(E) then
+          raise;
+        Pending := VUndefined;
+        AError := TaktUTF8ToUnicode(UTF8String(E.Message));
+        Result := False;
+      end;
     end;
-    PushRoot(ObjVal);
-    if not InjectGlobalBinding(AGlobalName, RootAt(Base)) then
-    begin
-      Pending := VUndefined;
-      AError := 'Failed to inject global binding "' + AGlobalName + '"';
-      Exit(False);
-    end;
-    Result := True;
   finally
     PopRoots(TempTop - Base);
   end;

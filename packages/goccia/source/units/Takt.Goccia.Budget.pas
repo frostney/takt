@@ -12,7 +12,14 @@ uses
 
 type
   ETaktGocciaBudgetError = class(Exception);
+  ETaktGocciaValidationError = class(Exception);
   ETaktGocciaInvalidLimitsError = class(Exception);
+
+  TTaktGocciaRejectionKind = (
+    tgrkNone,
+    tgrkBudget,
+    tgrkValidation
+  );
 
   TTaktGocciaLimits = record
     MaxCalls: Integer;
@@ -27,7 +34,23 @@ type
     class function Strict: TTaktGocciaLimits; static;
   end;
 
-  TTaktGocciaBudgetedEngine = class(TInterfacedObject, IDecisionEngine)
+  ITaktGocciaBudgetedEngine = interface(IDecisionEngine)
+    ['{9F4C6A2E-7D1B-4E93-A5B2-3C8F1E2D4A91}']
+    function ExecuteDecideOrRaise(const AState: UTF8String;
+      const AQuestions: TTaktQuestionArray): TTaktDecisionResult;
+    function ExecuteBatchOrRaise(
+      const AItems: TTaktBatchItemArray): TTaktBatchResult;
+    procedure ResetCallCount;
+    function RemainingCalls: Integer;
+    function GetCallsUsed: Integer;
+    function GetLimits: TTaktGocciaLimits;
+
+    property Limits: TTaktGocciaLimits read GetLimits;
+    property CallsUsed: Integer read GetCallsUsed;
+  end;
+
+  TTaktGocciaBudgetedEngine = class(TInterfacedObject, IDecisionEngine,
+    ITaktGocciaBudgetedEngine)
   private
     FInner: IDecisionEngine;
     FLimits: TTaktGocciaLimits;
@@ -35,13 +58,17 @@ type
     FCallsLock: TCriticalSection;
     function ValidateRequest(const AState: UTF8String;
       const AQuestions: TTaktQuestionArray;
+      out ARejectionKind: TTaktGocciaRejectionKind;
       out AErrorMessage: UTF8String): Boolean;
     function TryAdmitDecide(const AState: UTF8String;
       const AQuestions: TTaktQuestionArray;
+      out ARejectionKind: TTaktGocciaRejectionKind;
       out AErrorMessage: UTF8String): Boolean;
     function TryAdmitBatch(const AItems: TTaktBatchItemArray;
+      out ARejectionKind: TTaktGocciaRejectionKind;
       out AErrorMessage: UTF8String): Boolean;
     function GetCallsUsed: Integer;
+    function GetLimits: TTaktGocciaLimits;
   public
     constructor Create(const AInner: IDecisionEngine;
       const ALimits: TTaktGocciaLimits);
@@ -60,7 +87,7 @@ type
     procedure ResetCallCount;
     function RemainingCalls: Integer;
 
-    property Limits: TTaktGocciaLimits read FLimits;
+    property Limits: TTaktGocciaLimits read GetLimits;
     property CallsUsed: Integer read GetCallsUsed;
   end;
 
@@ -164,16 +191,26 @@ begin
   end;
 end;
 
+function TTaktGocciaBudgetedEngine.GetLimits: TTaktGocciaLimits;
+begin
+  Result := FLimits;
+end;
+
 function TTaktGocciaBudgetedEngine.ValidateRequest(const AState: UTF8String;
-  const AQuestions: TTaktQuestionArray; out AErrorMessage: UTF8String): Boolean;
+  const AQuestions: TTaktQuestionArray;
+  out ARejectionKind: TTaktGocciaRejectionKind;
+  out AErrorMessage: UTF8String): Boolean;
 var
   I: Integer;
   J: Integer;
   OptionBytes: Int64;
 begin
+  ARejectionKind := tgrkNone;
   AErrorMessage := '';
+
   if Length(AState) > FLimits.MaxStateBytes then
   begin
+    ARejectionKind := tgrkBudget;
     AErrorMessage := UTF8String(Format(
       'State length %d bytes exceeds limit of %d bytes',
       [Length(AState), FLimits.MaxStateBytes]));
@@ -182,19 +219,19 @@ begin
 
   if Length(AQuestions) > FLimits.MaxQuestions then
   begin
+    ARejectionKind := tgrkBudget;
     AErrorMessage := UTF8String(Format(
       'Question count %d exceeds limit of %d',
       [Length(AQuestions), FLimits.MaxQuestions]));
     Exit(False);
   end;
 
-  if not TaktValidateQuestions(AQuestions, AErrorMessage) then
-    Exit(False);
-
+  // Enforce cheap size/count caps before O(n^2) schema validation.
   for I := 0 to High(AQuestions) do
   begin
     if Length(AQuestions[I].Instructions) > FLimits.MaxInstructionsBytes then
     begin
+      ARejectionKind := tgrkBudget;
       AErrorMessage := UTF8String(Format(
         'Question "%s" instructions length %d bytes exceeds limit of %d bytes',
         [string(AQuestions[I].Id), Length(AQuestions[I].Instructions),
@@ -204,6 +241,7 @@ begin
 
     if Length(AQuestions[I].Options) > FLimits.MaxOptionsPerQuestion then
     begin
+      ARejectionKind := tgrkBudget;
       AErrorMessage := UTF8String(Format(
         'Question "%s" option count %d exceeds limit of %d',
         [string(AQuestions[I].Id), Length(AQuestions[I].Options),
@@ -217,6 +255,7 @@ begin
         Int64(Length(AQuestions[I].Options[J].Description));
       if OptionBytes > Int64(FLimits.MaxOptionBytes) then
       begin
+        ARejectionKind := tgrkBudget;
         AErrorMessage := UTF8String(Format(
           'Question "%s" option "%s" length %d bytes exceeds limit of %d bytes',
           [string(AQuestions[I].Id), string(AQuestions[I].Options[J].Key),
@@ -226,19 +265,28 @@ begin
     end;
   end;
 
+  if not TaktValidateQuestions(AQuestions, AErrorMessage) then
+  begin
+    ARejectionKind := tgrkValidation;
+    Exit(False);
+  end;
+
   Result := True;
 end;
 
 function TTaktGocciaBudgetedEngine.TryAdmitDecide(const AState: UTF8String;
-  const AQuestions: TTaktQuestionArray; out AErrorMessage: UTF8String): Boolean;
+  const AQuestions: TTaktQuestionArray;
+  out ARejectionKind: TTaktGocciaRejectionKind;
+  out AErrorMessage: UTF8String): Boolean;
 begin
-  if not ValidateRequest(AState, AQuestions, AErrorMessage) then
+  if not ValidateRequest(AState, AQuestions, ARejectionKind, AErrorMessage) then
     Exit(False);
 
   FCallsLock.Acquire;
   try
     if FCallsUsed >= FLimits.MaxCalls then
     begin
+      ARejectionKind := tgrkBudget;
       AErrorMessage := UTF8String(Format(
         'Decision call budget exhausted (%d/%d calls used)',
         [FCallsUsed, FLimits.MaxCalls]));
@@ -253,26 +301,32 @@ begin
 end;
 
 function TTaktGocciaBudgetedEngine.TryAdmitBatch(
-  const AItems: TTaktBatchItemArray; out AErrorMessage: UTF8String): Boolean;
+  const AItems: TTaktBatchItemArray;
+  out ARejectionKind: TTaktGocciaRejectionKind;
+  out AErrorMessage: UTF8String): Boolean;
 var
   I: Integer;
   Remaining: Integer;
 begin
+  ARejectionKind := tgrkNone;
   AErrorMessage := '';
   if not FLimits.AllowBatch then
   begin
+    ARejectionKind := tgrkBudget;
     AErrorMessage := 'Batch decision calls are disabled by host policy';
     Exit(False);
   end;
 
   if Length(AItems) = 0 then
   begin
+    ARejectionKind := tgrkValidation;
     AErrorMessage := 'Batch must contain at least one item';
     Exit(False);
   end;
 
   if Length(AItems) > FLimits.MaxBatchItems then
   begin
+    ARejectionKind := tgrkBudget;
     AErrorMessage := UTF8String(Format(
       'Batch item count %d exceeds limit of %d',
       [Length(AItems), FLimits.MaxBatchItems]));
@@ -280,7 +334,7 @@ begin
   end;
 
   for I := 0 to High(AItems) do
-    if not ValidateRequest(AItems[I].State, AItems[I].Questions,
+    if not ValidateRequest(AItems[I].State, AItems[I].Questions, ARejectionKind,
       AErrorMessage) then
     begin
       AErrorMessage := UTF8String(Format(
@@ -295,6 +349,7 @@ begin
       Remaining := 0;
     if Length(AItems) > Remaining then
     begin
+      ARejectionKind := tgrkBudget;
       AErrorMessage := UTF8String(Format(
         'Batch of %d items exceeds remaining call budget (%d/%d calls remaining)',
         [Length(AItems), Remaining, FLimits.MaxCalls]));
@@ -305,6 +360,15 @@ begin
     FCallsLock.Release;
   end;
   Result := True;
+end;
+
+procedure RaiseForRejection(const ARejectionKind: TTaktGocciaRejectionKind;
+  const AErrorMessage: UTF8String);
+begin
+  if ARejectionKind = tgrkValidation then
+    raise ETaktGocciaValidationError.Create(string(AErrorMessage))
+  else
+    raise ETaktGocciaBudgetError.Create(string(AErrorMessage));
 end;
 
 function TTaktGocciaBudgetedEngine.ModelInfo: TTaktModelInfo;
@@ -337,9 +401,10 @@ end;
 function TTaktGocciaBudgetedEngine.Decide(const AState: UTF8String;
   const AQuestions: TTaktQuestionArray): TTaktDecisionResult;
 var
+  RejectionKind: TTaktGocciaRejectionKind;
   ErrorMessage: UTF8String;
 begin
-  if not TryAdmitDecide(AState, AQuestions, ErrorMessage) then
+  if not TryAdmitDecide(AState, AQuestions, RejectionKind, ErrorMessage) then
     Exit(TaktDecisionError(FInner.ModelInfo.Name, ErrorMessage));
   Result := FInner.Decide(AState, AQuestions);
 end;
@@ -347,9 +412,10 @@ end;
 function TTaktGocciaBudgetedEngine.DecideBatch(
   const AItems: TTaktBatchItemArray): TTaktBatchResult;
 var
+  RejectionKind: TTaktGocciaRejectionKind;
   ErrorMessage: UTF8String;
 begin
-  if not TryAdmitBatch(AItems, ErrorMessage) then
+  if not TryAdmitBatch(AItems, RejectionKind, ErrorMessage) then
     Exit(TaktBatchError(ErrorMessage));
   Result := FInner.DecideBatch(AItems);
 end;
@@ -358,20 +424,22 @@ function TTaktGocciaBudgetedEngine.ExecuteDecideOrRaise(
   const AState: UTF8String;
   const AQuestions: TTaktQuestionArray): TTaktDecisionResult;
 var
+  RejectionKind: TTaktGocciaRejectionKind;
   ErrorMessage: UTF8String;
 begin
-  if not TryAdmitDecide(AState, AQuestions, ErrorMessage) then
-    raise ETaktGocciaBudgetError.Create(string(ErrorMessage));
+  if not TryAdmitDecide(AState, AQuestions, RejectionKind, ErrorMessage) then
+    RaiseForRejection(RejectionKind, ErrorMessage);
   Result := FInner.Decide(AState, AQuestions);
 end;
 
 function TTaktGocciaBudgetedEngine.ExecuteBatchOrRaise(
   const AItems: TTaktBatchItemArray): TTaktBatchResult;
 var
+  RejectionKind: TTaktGocciaRejectionKind;
   ErrorMessage: UTF8String;
 begin
-  if not TryAdmitBatch(AItems, ErrorMessage) then
-    raise ETaktGocciaBudgetError.Create(string(ErrorMessage));
+  if not TryAdmitBatch(AItems, RejectionKind, ErrorMessage) then
+    RaiseForRejection(RejectionKind, ErrorMessage);
   Result := FInner.DecideBatch(AItems);
 end;
 
