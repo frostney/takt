@@ -11,7 +11,7 @@ Embeddable FreePascal decision engine and specialised single-architecture local 
 - **Single-file GGUF (`F16` + `Q8_0`)** with per-layer `Q8_0 -> FP16` GPU scratch dequantization (~426 MiB GPU weight buffers for `Laya-Q8_0`).
 - **Multiple embedding surfaces:**
   - Native FreePascal (`lwpt` package)
-  - C ABI dynamic library (`libtakt.dylib` + `include/takt.h`)
+  - C ABI dynamic library (`libtakt.dylib`/`.so` + `include/takt.h`)
   - Optional `GocciaScript` adapter (`packages/goccia/`) with host-injected engine and call/size budgets
 - **Pure-FPC CPU reference backend** for synthetic unit tests and cross-platform CI.
 

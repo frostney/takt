@@ -9,11 +9,12 @@
 import { dlopen, FFIType, CString, ptr, type Pointer } from "bun:ffi";
 import { existsSync } from "node:fs";
 import { platform } from "node:os";
+import { join } from "node:path";
 
 function parseArgs(): { libPath: string; modelPath: string } {
   const args = process.argv.slice(2);
-  let libPath =
-    platform() === "darwin" ? "build/libtakt.dylib" : "build/libtakt.so";
+  const libName = platform() === "darwin" ? "libtakt.dylib" : "libtakt.so";
+  let libPath = join(import.meta.dir, "..", "build", libName);
   let modelPath = process.env.TAKT_MODEL_PATH ?? "";
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === "--lib" && i + 1 < args.length) {
@@ -37,6 +38,9 @@ function assert(condition: unknown, message: string): asserts condition {
 
 const { libPath, modelPath } = parseArgs();
 assert(existsSync(libPath), `Shared library not found: ${libPath}`);
+if (modelPath) {
+  assert(existsSync(modelPath), `Requested model file not found: ${modelPath}`);
+}
 
 const { symbols } = dlopen(libPath, {
   takt_version: { args: [], returns: FFIType.cstring },
@@ -71,11 +75,12 @@ function takeString(raw: Pointer | null): string {
 }
 
 const version = String(symbols.takt_version());
-assert(version === "0.1.0", `Unexpected version: ${version}`);
+assert(/^\d+\.\d+\.\d+$/.test(version), `Unexpected version format: ${version}`);
 
 // 1. Reference model + Decide + DecideBatch + error handling + Unload
 const refModel = symbols.takt_model_load_reference();
 assert(refModel !== null, "takt_model_load_reference returned NULL");
+assert(String(symbols.takt_last_error()) === "", "Expected empty takt_last_error");
 assert(symbols.takt_model_is_loaded(refModel) === 1, "Reference model not loaded");
 
 const refInfo = JSON.parse(takeString(symbols.takt_model_info_json(refModel)));
@@ -103,6 +108,7 @@ const refDecision = JSON.parse(
 );
 assert(refDecision.ok === true, `Reference Decide failed: ${JSON.stringify(refDecision)}`);
 assert(refDecision.answers.bucket.choice === "finance", `Expected finance, got ${refDecision.answers.bucket.choice}`);
+assert(String(symbols.takt_last_error()) === "", "Expected empty error after Decide");
 
 const batchPayload = JSON.stringify({
   items: [
@@ -114,11 +120,31 @@ const refBatch = JSON.parse(
   takeString(symbols.takt_engine_decide_batch_json(refEngine, ptr(toCStringBuffer(batchPayload))))
 );
 assert(refBatch.ok === true && refBatch.results.length === 2, "Reference DecideBatch failed");
+for (const item of refBatch.results) {
+  assert(item.ok === true, `Batch item failed: ${JSON.stringify(item)}`);
+}
 
 // Invalid JSON must return NULL and populate takt_last_error
 const badPtr = symbols.takt_engine_decide_json(refEngine, ptr(toCStringBuffer("{bad json")));
 assert(badPtr === null, "Invalid JSON should return NULL");
 assert(String(symbols.takt_last_error()).length > 0, "Expected non-empty takt_last_error");
+
+// Non-NULL ok=false response also sets takt_last_error, then success clears it
+const badQuestionPayload = JSON.stringify({
+  state: "test",
+  questions: { b: { type: "choice", instructions: "pick", criteria: { only: "one" } } },
+});
+const badQuestion = JSON.parse(
+  takeString(symbols.takt_engine_decide_json(refEngine, ptr(toCStringBuffer(badQuestionPayload))))
+);
+assert(badQuestion.ok === false, "Expected ok=false for single-option choice");
+assert(String(symbols.takt_last_error()).length > 0, "Expected takt_last_error set on ok=false");
+
+const okAgain = JSON.parse(
+  takeString(symbols.takt_engine_decide_json(refEngine, ptr(toCStringBuffer(decidePayload))))
+);
+assert(okAgain.ok === true, "Expected Decide success");
+assert(String(symbols.takt_last_error()) === "", "Expected takt_last_error cleared after success");
 
 // Unload must refuse subsequent calls cleanly
 symbols.takt_model_unload(refModel);
@@ -131,10 +157,13 @@ assert(afterUnload.ok === false, "Decide after Unload should report ok=false");
 symbols.takt_engine_free(refEngine);
 symbols.takt_model_free(refModel);
 
+// Verify host FP operations (NaN from Infinity - Infinity) remain un-trapped
+assert(Number.isNaN(Number.POSITIVE_INFINITY - Number.POSITIVE_INFINITY), "Expected NaN");
+
 console.log(`Bun FFI reference smoke PASS (version=${version}, lib=${libPath})`);
 
 // 2. Optional live Laya GGUF smoke test when --model or TAKT_MODEL_PATH is provided
-if (modelPath && existsSync(modelPath)) {
+if (modelPath) {
   const pathBuf = toCStringBuffer(modelPath);
   const layaModel = symbols.takt_model_load_file(ptr(pathBuf), 0, null);
   assert(layaModel !== null, `Failed to load ${modelPath}: ${symbols.takt_last_error()}`);
@@ -157,6 +186,7 @@ if (modelPath && existsSync(modelPath)) {
 
   symbols.takt_engine_free(layaEngine);
   symbols.takt_model_free(layaModel);
+  assert(Number.isNaN(Number.POSITIVE_INFINITY - Number.POSITIVE_INFINITY), "Expected NaN after Metal");
   console.log(
     `Bun FFI live Laya PASS (backend=${layaInfo.backend}, choice=${layaDecision.answers.bucket.choice}, ` +
       `prob=${layaDecision.answers.bucket.probabilities.finance.toFixed(4)}, ` +

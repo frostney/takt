@@ -87,3 +87,5 @@ jobs:
           lwpt test
           lwpt run build-lib
           lwpt run test-ffi
+          lwpt run build-lib-release
+          lwpt run test-ffi

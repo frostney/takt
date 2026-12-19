@@ -17,7 +17,7 @@ lwpt test
 
 ## C ABI shared library (`libtakt`)
 
-Build the relocatable C ABI dynamic library (`build/libtakt.dylib` on macOS, `build/libtakt.so` on Linux) matching [include/takt.h](../include/takt.h) and verify it through FFI:
+Build the C ABI dynamic library (`build/libtakt.dylib` with `@rpath/libtakt.dylib` install name on macOS; `build/libtakt.so` on Linux, compiled with `-Cg` for `takt` units — note that prebuilt non-PIC FPC RTL objects on Linux may emit `DT_TEXTREL` unless linked against a `-Cg`-built RTL) matching [include/takt.h](../include/takt.h) and verify it through FFI:
 
 ```sh
 lwpt run build-lib

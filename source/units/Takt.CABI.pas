@@ -39,6 +39,7 @@ uses
   SysUtils,
 
   Takt.Engine,
+  Takt.FPU,
   Takt.JSON,
   Takt.Laya,
   Takt.Reference;
@@ -168,27 +169,30 @@ begin
   Result := Box;
 end;
 
-function TaktCABIVersion: PAnsiChar; cdecl;
+function InternalLastError: PAnsiChar;
 begin
-  Result := TAKT_CABI_VERSION;
+  try
+    if Length(ThreadLastError) = 0 then
+      Result := @EMPTY_CSTRING
+    else
+      Result := PAnsiChar(ThreadLastError);
+  except
+    Result := @EMPTY_CSTRING;
+  end;
 end;
 
-function TaktCABILastError: PAnsiChar; cdecl;
+procedure InternalFreeString(AText: PAnsiChar);
 begin
-  if Length(ThreadLastError) = 0 then
-    Result := @EMPTY_CSTRING
-  else
-    Result := PAnsiChar(ThreadLastError);
+  try
+    if AText <> nil then
+      FreeMem(AText);
+  except
+    // Never unwind across C ABI boundary.
+  end;
 end;
 
-procedure TaktCABIFreeString(AText: PAnsiChar); cdecl;
-begin
-  if AText <> nil then
-    FreeMem(AText);
-end;
-
-function TaktCABIModelLoadFile(APath: PAnsiChar; ABackend: Int32;
-  AExpectedSHA256: PAnsiChar): PTaktModelHandle; cdecl;
+function InternalModelLoadFile(APath: PAnsiChar; ABackend: Int32;
+  AExpectedSHA256: PAnsiChar): PTaktModelHandle;
 var
   FilePath: string;
   Backend: TTaktLayaBackend;
@@ -196,8 +200,8 @@ var
   Model: ITaktModel;
 begin
   Result := nil;
-  ClearLastError;
   try
+    ClearLastError;
     if (APath = nil) or (APath^ = #0) then
     begin
       SetLastError('Model file path must not be empty');
@@ -217,32 +221,36 @@ begin
   except
     on Error: Exception do
       SetLastError(UTF8String(Error.Message));
+    else
+      SetLastError('Unknown internal error');
   end;
 end;
 
-function TaktCABIModelLoadReference: PTaktModelHandle; cdecl;
+function InternalModelLoadReference: PTaktModelHandle;
 var
   Model: ITaktModel;
 begin
   Result := nil;
-  ClearLastError;
   try
+    ClearLastError;
     Model := TTaktReferenceModel.Create;
     Result := WrapModel(Model);
   except
     on Error: Exception do
       SetLastError(UTF8String(Error.Message));
+    else
+      SetLastError('Unknown internal error');
   end;
 end;
 
-function TaktCABIModelInfoJSON(AModel: PTaktModelHandle): PAnsiChar; cdecl;
+function InternalModelInfoJSON(AModel: PTaktModelHandle): PAnsiChar;
 var
   Box: PTaktModelBox;
   InfoJSON: UTF8String;
 begin
   Result := nil;
-  ClearLastError;
   try
+    ClearLastError;
     if not TryResolveModelBox(AModel, Box) then
       Exit;
     InfoJSON := TaktModelInfoToJSON(Box^.Model.Info);
@@ -250,16 +258,18 @@ begin
   except
     on Error: Exception do
       SetLastError(UTF8String(Error.Message));
+    else
+      SetLastError('Unknown internal error');
   end;
 end;
 
-function TaktCABIModelIsLoaded(AModel: PTaktModelHandle): Int32; cdecl;
+function InternalModelIsLoaded(AModel: PTaktModelHandle): Int32;
 var
   Box: PTaktModelBox;
 begin
   Result := 0;
-  ClearLastError;
   try
+    ClearLastError;
     if not TryResolveModelBox(AModel, Box) then
       Exit;
     if Box^.Model.IsLoaded then
@@ -267,34 +277,38 @@ begin
   except
     on Error: Exception do
       SetLastError(UTF8String(Error.Message));
+    else
+      SetLastError('Unknown internal error');
   end;
 end;
 
-procedure TaktCABIModelUnload(AModel: PTaktModelHandle); cdecl;
+procedure InternalModelUnload(AModel: PTaktModelHandle);
 var
   Box: PTaktModelBox;
 begin
-  ClearLastError;
-  if AModel = nil then
-    Exit;
   try
+    ClearLastError;
+    if AModel = nil then
+      Exit;
     if not TryResolveModelBox(AModel, Box) then
       Exit;
     Box^.Model.Unload;
   except
     on Error: Exception do
       SetLastError(UTF8String(Error.Message));
+    else
+      SetLastError('Unknown internal error');
   end;
 end;
 
-procedure TaktCABIModelFree(AModel: PTaktModelHandle); cdecl;
+procedure InternalModelFree(AModel: PTaktModelHandle);
 var
   Box: PTaktModelBox;
 begin
-  ClearLastError;
-  if AModel = nil then
-    Exit;
   try
+    ClearLastError;
+    if AModel = nil then
+      Exit;
     if not TryResolveModelBox(AModel, Box) then
       Exit;
     Box^.Magic := 0;
@@ -303,18 +317,20 @@ begin
   except
     on Error: Exception do
       SetLastError(UTF8String(Error.Message));
+    else
+      SetLastError('Unknown internal error');
   end;
 end;
 
-function TaktCABIEngineCreate(AModel: PTaktModelHandle): PTaktEngineHandle; cdecl;
+function InternalEngineCreate(AModel: PTaktModelHandle): PTaktEngineHandle;
 var
   ModelBox: PTaktModelBox;
   EngineBox: PTaktEngineBox;
   Engine: IDecisionEngine;
 begin
   Result := nil;
-  ClearLastError;
   try
+    ClearLastError;
     if not TryResolveModelBox(AModel, ModelBox) then
       Exit;
     Engine := ModelBox^.Model.CreateEngine;
@@ -325,11 +341,13 @@ begin
   except
     on Error: Exception do
       SetLastError(UTF8String(Error.Message));
+    else
+      SetLastError('Unknown internal error');
   end;
 end;
 
-function TaktCABIEngineDecideJSON(AEngine: PTaktEngineHandle;
-  ARequestJSON: PAnsiChar): PAnsiChar; cdecl;
+function InternalEngineDecideJSON(AEngine: PTaktEngineHandle;
+  ARequestJSON: PAnsiChar): PAnsiChar;
 var
   Box: PTaktEngineBox;
   RequestText: UTF8String;
@@ -339,8 +357,8 @@ var
   DecisionResult: TTaktDecisionResult;
 begin
   Result := nil;
-  ClearLastError;
   try
+    ClearLastError;
     if not TryResolveEngineBox(AEngine, Box) then
       Exit;
     if ARequestJSON = nil then
@@ -362,11 +380,13 @@ begin
   except
     on Error: Exception do
       SetLastError(UTF8String(Error.Message));
+    else
+      SetLastError('Unknown internal error');
   end;
 end;
 
-function TaktCABIEngineDecideBatchJSON(AEngine: PTaktEngineHandle;
-  ARequestJSON: PAnsiChar): PAnsiChar; cdecl;
+function InternalEngineDecideBatchJSON(AEngine: PTaktEngineHandle;
+  ARequestJSON: PAnsiChar): PAnsiChar;
 var
   Box: PTaktEngineBox;
   RequestText: UTF8String;
@@ -375,8 +395,8 @@ var
   BatchResult: TTaktBatchResult;
 begin
   Result := nil;
-  ClearLastError;
   try
+    ClearLastError;
     if not TryResolveEngineBox(AEngine, Box) then
       Exit;
     if ARequestJSON = nil then
@@ -397,17 +417,19 @@ begin
   except
     on Error: Exception do
       SetLastError(UTF8String(Error.Message));
+    else
+      SetLastError('Unknown internal error');
   end;
 end;
 
-procedure TaktCABIEngineFree(AEngine: PTaktEngineHandle); cdecl;
+procedure InternalEngineFree(AEngine: PTaktEngineHandle);
 var
   Box: PTaktEngineBox;
 begin
-  ClearLastError;
-  if AEngine = nil then
-    Exit;
   try
+    ClearLastError;
+    if AEngine = nil then
+      Exit;
     if not TryResolveEngineBox(AEngine, Box) then
       Exit;
     Box^.Magic := 0;
@@ -416,7 +438,129 @@ begin
   except
     on Error: Exception do
       SetLastError(UTF8String(Error.Message));
+    else
+      SetLastError('Unknown internal error');
   end;
+end;
+
+{ Exported C ABI entry points intentionally hold NO managed locals and NO
+  try/finally blocks so FPC emits zero prologue threadvar/exception-frame
+  calls before TaktReadHardwareFPUState snapshots the host thread's FPCR. }
+
+function TaktCABIVersion: PAnsiChar; cdecl;
+begin
+  Result := TAKT_CABI_VERSION;
+end;
+
+function TaktCABILastError: PAnsiChar; cdecl;
+var
+  SavedFPUState: TTaktFPUState;
+begin
+  SavedFPUState := TaktReadHardwareFPUState;
+  Result := InternalLastError;
+  TaktRestoreHardwareFPUState(SavedFPUState);
+end;
+
+procedure TaktCABIFreeString(AText: PAnsiChar); cdecl;
+var
+  SavedFPUState: TTaktFPUState;
+begin
+  SavedFPUState := TaktReadHardwareFPUState;
+  InternalFreeString(AText);
+  TaktRestoreHardwareFPUState(SavedFPUState);
+end;
+
+function TaktCABIModelLoadFile(APath: PAnsiChar; ABackend: Int32;
+  AExpectedSHA256: PAnsiChar): PTaktModelHandle; cdecl;
+var
+  SavedFPUState: TTaktFPUState;
+begin
+  SavedFPUState := TaktReadHardwareFPUState;
+  Result := InternalModelLoadFile(APath, ABackend, AExpectedSHA256);
+  TaktRestoreHardwareFPUState(SavedFPUState);
+end;
+
+function TaktCABIModelLoadReference: PTaktModelHandle; cdecl;
+var
+  SavedFPUState: TTaktFPUState;
+begin
+  SavedFPUState := TaktReadHardwareFPUState;
+  Result := InternalModelLoadReference;
+  TaktRestoreHardwareFPUState(SavedFPUState);
+end;
+
+function TaktCABIModelInfoJSON(AModel: PTaktModelHandle): PAnsiChar; cdecl;
+var
+  SavedFPUState: TTaktFPUState;
+begin
+  SavedFPUState := TaktReadHardwareFPUState;
+  Result := InternalModelInfoJSON(AModel);
+  TaktRestoreHardwareFPUState(SavedFPUState);
+end;
+
+function TaktCABIModelIsLoaded(AModel: PTaktModelHandle): Int32; cdecl;
+var
+  SavedFPUState: TTaktFPUState;
+begin
+  SavedFPUState := TaktReadHardwareFPUState;
+  Result := InternalModelIsLoaded(AModel);
+  TaktRestoreHardwareFPUState(SavedFPUState);
+end;
+
+procedure TaktCABIModelUnload(AModel: PTaktModelHandle); cdecl;
+var
+  SavedFPUState: TTaktFPUState;
+begin
+  SavedFPUState := TaktReadHardwareFPUState;
+  InternalModelUnload(AModel);
+  TaktRestoreHardwareFPUState(SavedFPUState);
+end;
+
+procedure TaktCABIModelFree(AModel: PTaktModelHandle); cdecl;
+var
+  SavedFPUState: TTaktFPUState;
+begin
+  SavedFPUState := TaktReadHardwareFPUState;
+  InternalModelFree(AModel);
+  TaktRestoreHardwareFPUState(SavedFPUState);
+end;
+
+function TaktCABIEngineCreate(AModel: PTaktModelHandle): PTaktEngineHandle; cdecl;
+var
+  SavedFPUState: TTaktFPUState;
+begin
+  SavedFPUState := TaktReadHardwareFPUState;
+  Result := InternalEngineCreate(AModel);
+  TaktRestoreHardwareFPUState(SavedFPUState);
+end;
+
+function TaktCABIEngineDecideJSON(AEngine: PTaktEngineHandle;
+  ARequestJSON: PAnsiChar): PAnsiChar; cdecl;
+var
+  SavedFPUState: TTaktFPUState;
+begin
+  SavedFPUState := TaktReadHardwareFPUState;
+  Result := InternalEngineDecideJSON(AEngine, ARequestJSON);
+  TaktRestoreHardwareFPUState(SavedFPUState);
+end;
+
+function TaktCABIEngineDecideBatchJSON(AEngine: PTaktEngineHandle;
+  ARequestJSON: PAnsiChar): PAnsiChar; cdecl;
+var
+  SavedFPUState: TTaktFPUState;
+begin
+  SavedFPUState := TaktReadHardwareFPUState;
+  Result := InternalEngineDecideBatchJSON(AEngine, ARequestJSON);
+  TaktRestoreHardwareFPUState(SavedFPUState);
+end;
+
+procedure TaktCABIEngineFree(AEngine: PTaktEngineHandle); cdecl;
+var
+  SavedFPUState: TTaktFPUState;
+begin
+  SavedFPUState := TaktReadHardwareFPUState;
+  InternalEngineFree(AEngine);
+  TaktRestoreHardwareFPUState(SavedFPUState);
 end;
 
 end.

@@ -40,4 +40,8 @@ exports
   TaktCABIEngineFree name 'takt_engine_free';
 {$ENDIF}
 
+begin
+  // Enable atomic reference counting across foreign host threads (required on
+  // x86_64 where HookThread does not set IsMultiThread).
+  IsMultiThread := True;
 end.

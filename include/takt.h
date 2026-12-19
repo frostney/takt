@@ -8,12 +8,17 @@
  * Strings returned by takt_version() and takt_last_error() are borrowed and
  * MUST NOT be passed to takt_free_string().
  *
- * Thread safety:
+ * Thread safety & lifetime:
  * - One takt_model_t may be shared across threads to create independent
  *   takt_engine_t handles.
  * - Each takt_engine_t serializes its own execution internally.
+ * - Callers MUST NOT free a handle while another thread is using it, and MUST
+ *   NOT use a handle after freeing it (undefined behavior; internal handle
+ *   checks are best-effort only).
  * - takt_last_error() is thread-local and remains valid until the next takt_*
- *   call on the same thread.
+ *   call on the same thread. Both NULL returns and non-NULL JSON responses
+ *   containing {"ok":false,...} populate takt_last_error(); successful calls
+ *   clear it to "".
  */
 
 #ifndef TAKT_H
@@ -65,7 +70,8 @@ int32_t takt_model_is_loaded(takt_model_t *model);
 /* Releases resident weights while keeping the handle valid (NULL-safe). */
 void takt_model_unload(takt_model_t *model);
 
-/* Frees a model handle (NULL-safe). Existing engines remain memory-safe. */
+/* Frees a model handle (NULL-safe). Existing engines keep an internal
+ * reference to the model and remain memory-safe. */
 void takt_model_free(takt_model_t *model);
 
 /* Creates a lightweight execution engine bound to model.
@@ -73,11 +79,13 @@ void takt_model_free(takt_model_t *model);
 takt_engine_t *takt_engine_create(takt_model_t *model);
 
 /* Runs Decide on a UTF-8 JSON request {"state": ..., "questions": ...}.
- * Returns a newly allocated JSON response string, or NULL on handle/parse error. */
+ * Returns a newly allocated JSON response string, or NULL on handle/parse error.
+ * A non-NULL response with {"ok":false} also sets takt_last_error(). */
 char *takt_engine_decide_json(takt_engine_t *engine, const char *request_json);
 
 /* Runs DecideBatch on a UTF-8 JSON request {"items": [...]}.
- * Returns a newly allocated JSON response string, or NULL on handle/parse error. */
+ * Returns a newly allocated JSON response string, or NULL on handle/parse error.
+ * A non-NULL response with {"ok":false} also sets takt_last_error(). */
 char *takt_engine_decide_batch_json(takt_engine_t *engine,
                                     const char *request_json);
 

@@ -4,8 +4,17 @@
 import argparse
 import ctypes
 import json
+import math
 import os
+from pathlib import Path
+import re
 import sys
+import threading
+
+
+def check(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(f"FFI check failed: {message}")
 
 
 def load_library(path: str) -> ctypes.CDLL:
@@ -61,8 +70,37 @@ def take_string(lib: ctypes.CDLL, raw_ptr: int) -> str:
     return text
 
 
+def verify_threaded_fp_safety(lib: ctypes.CDLL, model: int, payload: bytes) -> None:
+    """Verify foreign host threads do not get FP traps enabled by libtakt."""
+    errors = []
+
+    def worker() -> None:
+        try:
+            eng = lib.takt_engine_create(model)
+            check(bool(eng), f"worker engine create failed: {lib.takt_last_error().decode()}")
+            res = json.loads(take_string(lib, lib.takt_engine_decide_json(eng, payload)))
+            check(res["ok"] is True, f"worker decide failed: {res}")
+            lib.takt_engine_free(eng)
+            # Trigger IEEE-754 invalid op (inf - inf -> NaN) on the host thread;
+            # if FPC HookThread/SysInitFPU enabled FPCR traps, this kills the process.
+            nan_val = float("inf") - float("inf")
+            check(math.isnan(nan_val), "expected NaN from inf - inf")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    check(not errors, f"worker thread errors: {errors}")
+
+
 def main() -> int:
-    default_lib = "build/libtakt.dylib" if sys.platform == "darwin" else "build/libtakt.so"
+    repo_root = Path(__file__).resolve().parent.parent
+    lib_name = "libtakt.dylib" if sys.platform == "darwin" else "libtakt.so"
+    default_lib = str(repo_root / "build" / lib_name)
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lib", default=default_lib, help="Path to libtakt shared library")
     parser.add_argument("--model", default="", help="Optional path to Laya GGUF model")
@@ -70,20 +108,23 @@ def main() -> int:
 
     if not os.path.exists(args.lib):
         raise FileNotFoundError(f"Shared library not found: {args.lib}")
+    if args.model and not os.path.exists(args.model):
+        raise FileNotFoundError(f"Requested --model file not found: {args.model}")
 
     lib = load_library(args.lib)
     version = lib.takt_version().decode("utf-8")
-    assert version == "0.1.0", f"Unexpected version: {version}"
+    check(bool(re.match(r"^\d+\.\d+\.\d+$", version)), f"Unexpected version format: {version}")
 
     model = lib.takt_model_load_reference()
-    assert model, "takt_model_load_reference returned NULL"
-    assert lib.takt_model_is_loaded(model) == 1
+    check(bool(model), "takt_model_load_reference returned NULL")
+    check(lib.takt_last_error().decode("utf-8") == "", "expected empty takt_last_error")
+    check(lib.takt_model_is_loaded(model) == 1, "reference model should be loaded")
 
     info = json.loads(take_string(lib, lib.takt_model_info_json(model)))
-    assert info["architecture"] == "reference"
+    check(info["architecture"] == "reference", f"Unexpected info: {info}")
 
     engine = lib.takt_engine_create(model)
-    assert engine, "takt_engine_create returned NULL"
+    check(bool(engine), "takt_engine_create returned NULL")
 
     payload = json.dumps(
         {
@@ -102,8 +143,16 @@ def main() -> int:
     ).encode("utf-8")
 
     result = json.loads(take_string(lib, lib.takt_engine_decide_json(engine, payload)))
-    assert result["ok"] is True
-    assert result["answers"]["bucket"]["choice"] == "finance"
+    check(result["ok"] is True, f"Decide failed: {result}")
+    check(lib.takt_last_error().decode("utf-8") == "", "expected empty error after Decide")
+    bucket = result["answers"]["bucket"]
+    check(bucket["choice"] == "finance", f"Expected finance, got {bucket['choice']}")
+    probs = bucket["probabilities"]
+    check(0.0 <= probs["finance"] <= 1.0 and 0.0 <= probs["code"] <= 1.0, f"bad probs: {probs}")
+    check(abs(probs["finance"] + probs["code"] - 1.0) < 1e-6, f"probs sum != 1: {probs}")
+
+    # Threaded FPCR + concurrent engine check
+    verify_threaded_fp_safety(lib, model, payload)
 
     batch_payload = json.dumps(
         {
@@ -116,33 +165,52 @@ def main() -> int:
     batch_result = json.loads(
         take_string(lib, lib.takt_engine_decide_batch_json(engine, batch_payload))
     )
-    assert batch_result["ok"] is True and len(batch_result["results"]) == 2
+    check(batch_result["ok"] is True and len(batch_result["results"]) == 2, f"batch failed: {batch_result}")
+    for item in batch_result["results"]:
+        check(item["ok"] is True, f"batch item failed: {item}")
 
-    # Error handling via takt_last_error
-    assert not lib.takt_engine_decide_json(engine, b"{invalid")
-    assert len(lib.takt_last_error().decode("utf-8")) > 0
-    assert not lib.takt_model_load_file(b"/nonexistent.gguf", 99, None)
-    assert "Invalid backend" in lib.takt_last_error().decode("utf-8")
+    # Error handling via takt_last_error (NULL + non-NULL ok=False + clearing on success)
+    check(not lib.takt_engine_decide_json(engine, b"{invalid"), "invalid JSON should return NULL")
+    check(len(lib.takt_last_error().decode("utf-8")) > 0, "expected error for invalid JSON")
+    check(not lib.takt_model_load_file(b"/nonexistent.gguf", 99, None), "invalid backend should return NULL")
+    check("Invalid backend" in lib.takt_last_error().decode("utf-8"), "expected Invalid backend message")
+
+    single_opt = json.dumps(
+        {
+            "state": "test",
+            "questions": {"b": {"type": "choice", "instructions": "pick", "criteria": {"only": "one"}}},
+        }
+    ).encode("utf-8")
+    bad_q_res = json.loads(take_string(lib, lib.takt_engine_decide_json(engine, single_opt)))
+    check(bad_q_res["ok"] is False, "single-option choice should return ok=False")
+    check(len(lib.takt_last_error().decode("utf-8")) > 0, "ok=False should populate takt_last_error")
+
+    # Successful call clears takt_last_error
+    ok_again = json.loads(take_string(lib, lib.takt_engine_decide_json(engine, payload)))
+    check(ok_again["ok"] is True, "expected Decide success")
+    check(lib.takt_last_error().decode("utf-8") == "", "expected takt_last_error cleared after success")
 
     # Unload refusal
     lib.takt_model_unload(model)
-    assert lib.takt_model_is_loaded(model) == 0
+    check(lib.takt_model_is_loaded(model) == 0, "expected unloaded status")
     after_unload = json.loads(take_string(lib, lib.takt_engine_decide_json(engine, payload)))
-    assert after_unload["ok"] is False
+    check(after_unload["ok"] is False, "expected ok=False after unload")
+    check("unloaded" in lib.takt_last_error().decode("utf-8").lower(), "expected unloaded error")
 
     lib.takt_engine_free(engine)
     lib.takt_model_free(model)
     print(f"Python ctypes FFI reference smoke PASS (version={version}, lib={args.lib})")
 
-    if args.model and os.path.exists(args.model):
+    if args.model:
         laya_model = lib.takt_model_load_file(args.model.encode("utf-8"), 0, None)
-        assert laya_model, f"Failed to load {args.model}: {lib.takt_last_error().decode()}"
+        check(bool(laya_model), f"Failed to load {args.model}: {lib.takt_last_error().decode()}")
         laya_info = json.loads(take_string(lib, lib.takt_model_info_json(laya_model)))
         laya_engine = lib.takt_engine_create(laya_model)
-        assert laya_engine, "Failed to create Laya engine"
+        check(bool(laya_engine), "Failed to create Laya engine")
         laya_res = json.loads(take_string(lib, lib.takt_engine_decide_json(laya_engine, payload)))
-        assert laya_res["ok"] is True
-        assert laya_res["answers"]["bucket"]["choice"] == "finance"
+        check(laya_res["ok"] is True, f"Laya Decide failed: {laya_res}")
+        check(laya_res["answers"]["bucket"]["choice"] == "finance", "Expected finance on Laya")
+        verify_threaded_fp_safety(lib, laya_model, payload)
         lib.takt_engine_free(laya_engine)
         lib.takt_model_free(laya_model)
         print(

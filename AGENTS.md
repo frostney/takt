@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`takt` is an MIT-licensed, clean-room FreePascal decision engine library (`Takt.*`) with specialised single-architecture model loaders (`Takt.Laya`), a C ABI dynamic library (`libtakt.dylib`), and an optional `GocciaScript` adapter (`packages/goccia/`).
+`takt` is an MIT-licensed, clean-room FreePascal decision engine library (`Takt.*`) with specialised single-architecture model loaders (`Takt.Laya`), a C ABI dynamic library (`libtakt.dylib`/`.so`), and an optional `GocciaScript` adapter (`packages/goccia/`).
 
 ## Hard constraints
 
