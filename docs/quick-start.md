@@ -5,7 +5,7 @@
 - Free Pascal `3.3.1` (pinned in `lwpt.toml`; install via `frostney/fpc-toolchain`)
 - `lwpt` (`0.10.1` or newer)
 - `curl` (only required for `takt fetch`)
-- Optional: `lefthook` for pre-commit formatting and `AGENTS.md` checks
+- Optional: `lefthook` for pre-commit formatting
 
 ## Build and test
 
