@@ -72,11 +72,10 @@ jobs:
       - name: lwpt install
         run: lwpt install --frozen
 
-      - name: Format, agents, health, and duplication gates
+      - name: Format, health, and duplication gates
         run: |
           set -euo pipefail
           lwpt format --check
-          lwpt agents --check
           lwpt health
           lwpt duplication
           (cd packages/goccia && lwpt format --check && lwpt health && lwpt duplication)

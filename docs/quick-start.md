@@ -82,7 +82,6 @@ See [docs/tooling.md](tooling.md) for the authoritative gate list (root + `packa
 lwpt format --check
 lwpt health
 lwpt duplication
-lwpt agents --check
 (cd packages/goccia && lwpt format --check && lwpt health && lwpt duplication)
 ```
 

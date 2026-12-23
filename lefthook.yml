@@ -18,10 +18,3 @@ pre-commit:
       stage_fixed: true
       fail_text: |
         packages/goccia lwpt format failed. Run (cd packages/goccia && lwpt format).
-
-    agents:
-      glob: "*.{pas,toml,md}"
-      run: ${TAKT_LWPT:-lwpt} agents
-      stage_fixed: true
-      fail_text: |
-        lwpt agents failed. Regenerate the AGENTS.md command block with `lwpt agents`.
