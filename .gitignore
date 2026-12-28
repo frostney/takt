@@ -9,6 +9,9 @@ build/
 **/.lwpt/workers/
 **/.lwpt/install.lock
 
+# The optional adapter's GocciaScript source (70 MB), which `lwpt install` puts there.
+packages/goccia/.lwpt/
+
 # Defensive FPC artefacts.
 *.o
 *.ppu
