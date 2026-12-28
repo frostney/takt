@@ -22,7 +22,7 @@ version = "3.3.1"
 args = ["-dCLI_UNICODE_STRINGS", "-dHTTPCLIENT_UNICODE_STRINGS"]
 
 # The live integration smoke. The engine's flags apply in both modes: it is not written for the development build's
-# range, overflow and assertion checks.
+# range, stack and assertion checks.
 [build.smoke]
 source = "tests/goccia_integration_smoke.pas"
 output = "build/goccia-smoke"
