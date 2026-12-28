@@ -93,7 +93,8 @@ jobs:
         working-directory: packages/goccia
         run: |
           set -euo pipefail
-          lwpt install --frozen
+          lwpt install
+          git diff --exit-code -- lwpt.lock lwpt.cfg
           for mode in dev release; do
             lwpt build --mode "$mode" smoke
             ./build/goccia-smoke

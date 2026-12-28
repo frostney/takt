@@ -9,8 +9,9 @@ name = "takt-goccia"
 version = "0.1.0"
 units = ["source/units", "tests"]
 
+# An exact version: .lwpt/ is not committed here, and an install without it takes the newest version a range allows.
 [dependencies]
-gocciascript = { source = "frostney/GocciaScript", version = "^0.23.0", include = ["lwpt.toml", "source/**"], exclude = ["**/*.Test.pas"] }
+gocciascript = { source = "frostney/GocciaScript", version = "0.23.0", include = ["lwpt.toml", "source/**"], exclude = ["**/*.Test.pas"] }
 
 [compiler]
 default = "pinned"
