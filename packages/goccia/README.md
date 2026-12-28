@@ -1,6 +1,6 @@
 # takt-goccia
 
-Optional [GocciaScript](https://github.com/frostney/GocciaScript) host-capability adapter for `takt` (verified against GocciaScript `main` commit `4d644a2d`, targeting the `Goccia.Embed` / `Goccia.Core` / `Goccia.VM` engine API).
+Optional [GocciaScript](https://github.com/frostney/GocciaScript) host-capability adapter for `takt` (GocciaScript `0.23.0` or later, targeting the `Goccia.Embed` / `Goccia.Core` / `Goccia.VM` engine API).
 
 Core `takt` stays free of third-party runtime dependencies; hosts that embed GocciaScript can opt into this subpackage to expose a host-injected `IDecisionEngine` to scripts under explicit call and payload budgets.
 
@@ -74,24 +74,21 @@ end;
 
 ## Testing
 
-- **Budget unit suite (no GocciaScript checkout required; discovered and run automatically by root `lwpt test` in CI):**
+- **Budget unit suite (needs no GocciaScript; discovered and run automatically by root `lwpt test` in CI):**
   ```sh
   lwpt test packages/goccia/source/units/Takt.Goccia.Budget.Test.pas
   ```
 - **Subpackage formatting, complexity, and duplication gates:** see [docs/tooling.md](../../docs/tooling.md).
-- **Live GocciaScript integration smoke test (runs both dev and prod builds, `host:takt` module, frozen global + frozen methods, detached-host generation check, deterministic per-allocation `GCStress` + `GCVerify`, and optional live GGUF model):**
-  First run `./build.pas engine` once inside your GocciaScript checkout (commit `4d644a2d` or newer with `source/engine/`) to generate `build/engine/gen/*.inc`, then run:
+- **Live GocciaScript integration smoke test (`host:takt` module, frozen global + frozen methods, detached-host generation check, deterministic per-allocation `GCStress` + `GCVerify`, and optional live GGUF model; CI runs it in both build modes without the model):**
   ```sh
-  bash packages/goccia/scripts/test-goccia.sh --goccia-dir /path/to/GocciaScript
-  bash packages/goccia/scripts/test-goccia.sh --goccia-dir /path/to/GocciaScript --model ~/.cache/takt/Laya-Q8_0.gguf
+  cd packages/goccia
+  lwpt install
+  lwpt build smoke
+  ./build/goccia-smoke
+  ./build/goccia-smoke --model ~/.cache/takt/Laya-Q8_0.gguf
   ```
 
-## Packaging Notes (`lwpt` Compatibility)
+## Packaging Notes
 
-Until `GocciaScript` ships its own `lwpt.toml` manifest, hosts consuming `takt-goccia` pass `takt`'s `source/units` (unit + include path), `packages/goccia/source/units` (unit + include path), and `GocciaScript`'s unit/include roots directly (see `packages/goccia/scripts/test-goccia.sh`). Key packaging constraints observed while integrating against `Goccia.Embed`:
-
-1. **Generated prelude includes (`build/engine/gen/*.inc`) and `Goccia.PreludeSnapshot.inc`:** `Goccia.Embed` includes generated JS preludes and a per-target snapshot include (an empty snapshot stub works for embedders that compile preludes at engine startup).
-2. **Compiled `.res` resources (`source/generated/*.res`):** FPC resolves `{$R ...}` resources from the `-FU` unit output directory, so build scripts copy `source/generated/*.res` into `-FU`.
-3. **Compiler mode boundary (`delphiunicode` vs `delphi`) and `-OoNOFASTMATH`:** `GocciaScript` compiles in `{$mode delphiunicode}` (`string` = `UnicodeString`) with `-OoNOFASTMATH`, while core `takt` uses `{$mode delphi}` (`UTF8String`). `Takt.Goccia.pas` and `Takt.Goccia.Marshaling.pas` share `Takt.Goccia.Shared.inc` (`{$mode delphiunicode}`) and convert explicitly at the `Takt.Engine` boundary.
-4. **Compiler build alignment (`toolchain.lock`):** `GocciaScript` pins an exact `fpc-toolchain` build identity (`toolchain.lock`), which `test-goccia.sh` resolves automatically when installed.
-5. **Multi-root layout and shared-unit overlap:** `GocciaScript` uses four library roots (`source/engine`, `source/units`, `source/shared`, `source/generated`), and `source/shared/` currently carries its own `Shared.inc`, `TestingPascalLibrary.pas`, `HTTPClient.pas`, and `OrderedStringMap.pas`, which overlap with `lwpt`'s canonical packages until `GocciaScript` migrates to `lwpt` package dependencies.
+- **Building a host:** depend on GocciaScript as its [embedding guide](https://github.com/frostney/GocciaScript/blob/main/docs/embedding.md#building-an-embedding) shows, and add `takt`'s `source/units` and `packages/goccia/source/units` as unit and include paths. The `smoke` entry in [lwpt.toml](lwpt.toml) is a complete example.
+- **Compiler mode boundary (`delphiunicode` vs `delphi`):** GocciaScript compiles in `{$mode delphiunicode}` (`string` = `UnicodeString`), while core `takt` uses `{$mode delphi}` (`UTF8String`). `Takt.Goccia.pas` and `Takt.Goccia.Marshaling.pas` share `Takt.Goccia.Shared.inc` (`{$mode delphiunicode}`) and convert explicitly at the `Takt.Engine` boundary.

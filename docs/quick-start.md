@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Free Pascal `3.3.1` (pinned in `lwpt.toml`; install via `frostney/fpc-toolchain`)
-- `lwpt` (`0.10.1` or newer)
+- `lwpt` (`1.0.0` or newer)
 - `curl` (only required for `takt fetch`)
 - Optional: `lefthook` for pre-commit formatting
 
@@ -35,8 +35,8 @@ Core `takt` has zero third-party runtime dependencies. Hosts embedding `GocciaSc
 ```sh
 # Standalone budget enforcement unit suite (also run by root `lwpt test` in CI):
 lwpt test packages/goccia/source/units/Takt.Goccia.Budget.Test.pas
-# Live GocciaScript integration smoke test (dev + prod, host:takt module + frozen global + GCStress):
-bash packages/goccia/scripts/test-goccia.sh --goccia-dir /path/to/GocciaScript
+# Live GocciaScript integration smoke test (host:takt module + frozen global + GCStress; also run in CI):
+(cd packages/goccia && lwpt install && lwpt build smoke && ./build/goccia-smoke)
 ```
 
 ## CLI usage

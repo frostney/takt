@@ -9,6 +9,25 @@ name = "takt-goccia"
 version = "0.1.0"
 units = ["source/units", "tests"]
 
+[dependencies]
+gocciascript = { source = "frostney/GocciaScript", version = "^0.23.0", include = ["lwpt.toml", "source/**"], exclude = ["**/*.Test.pas"] }
+
+[compiler]
+default = "pinned"
+
+# The engine uses lwpt's cli and httpclient packages with Unicode strings, and does not compile without these defines.
+[compiler.profiles.pinned]
+driver = "fpc"
+version = "3.3.1"
+args = ["-dCLI_UNICODE_STRINGS", "-dHTTPCLIENT_UNICODE_STRINGS"]
+
+# The live integration smoke. The engine's flags apply in both modes: it is not written for the development build's
+# range, overflow and assertion checks.
+[build.smoke]
+source = "tests/goccia_integration_smoke.pas"
+output = "build/goccia-smoke"
+flags = ["-Fu../../source/units", "-Fi../../source/units", "-O4", "-OoNOFASTMATH", "-dPRODUCTION", "-Ct-", "-Cr-", "-Sa-"]
+
 [health]
 max-file-cyclomatic = 120
 max-file-cognitive = 150
