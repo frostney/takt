@@ -7,7 +7,7 @@
 [package]
 name = "takt-goccia"
 version = "0.1.0"
-units = ["source/units", "tests"]
+units = ["source/units", "tests", "examples"]
 
 # An exact version: .lwpt/ is not committed here, and an install without it takes the newest version a range allows.
 [dependencies]
@@ -27,6 +27,11 @@ args = ["-dCLI_UNICODE_STRINGS", "-dHTTPCLIENT_UNICODE_STRINGS"]
 [build.smoke]
 source = "tests/goccia_integration_smoke.pas"
 output = "build/goccia-smoke"
+flags = ["-Fu../../source/units", "-Fi../../source/units", "-O4", "-OoNOFASTMATH", "-dPRODUCTION", "-Ct-", "-Cr-", "-Sa-"]
+
+[build.sort-files]
+source = "examples/sort_files_host.pas"
+output = "build/sort-files"
 flags = ["-Fu../../source/units", "-Fi../../source/units", "-O4", "-OoNOFASTMATH", "-dPRODUCTION", "-Ct-", "-Cr-", "-Sa-"]
 
 [health]

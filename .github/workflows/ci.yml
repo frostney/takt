@@ -89,7 +89,7 @@ jobs:
           lwpt run build-lib-release
           lwpt run test-ffi
 
-      - name: GocciaScript adapter smoke
+      - name: GocciaScript adapter smoke and example
         working-directory: packages/goccia
         run: |
           set -euo pipefail
@@ -99,3 +99,6 @@ jobs:
             lwpt build --mode "$mode" smoke
             ./build/goccia-smoke
           done
+          lwpt build sort-files
+          ./build/sort-files --reference
+          ./build/sort-files --reference --json > /dev/null
