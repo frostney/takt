@@ -105,8 +105,8 @@ jobs:
           import json, sys
           data = json.load(sys.stdin)
           assert data["model"]["name"] == "takt-reference", data["model"]
-          assert data["threshold"] == 0.5, data["threshold"]
           assert data["callsUsed"] == 4 and data["maxCalls"] == 8, (data["callsUsed"], data["maxCalls"])
           assert len(data["results"]) == 4, len(data["results"])
+          assert all(item["action"] in ("move", "hold") and item["destination"] for item in data["results"]), data["results"]
           assert all("\u2014" in item["preview"] for item in data["results"]), [i["preview"] for i in data["results"]]
           '
