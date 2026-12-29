@@ -157,10 +157,21 @@ end;
 procedure WriteUTF8Line(const AText: UTF8String);
 var
   Line: RawByteString;
+  Offset: SizeInt;
+  Remaining: SizeInt;
+  Written: SizeInt;
 begin
   Line := RawByteString(AText) + RawByteString(LineEnding);
-  if Length(Line) > 0 then
-    FileWrite(StdOutputHandle, Line[1], Length(Line));
+  Offset := 1;
+  Remaining := Length(Line);
+  while Remaining > 0 do
+  begin
+    Written := FileWrite(StdOutputHandle, Line[Offset], Remaining);
+    if Written <= 0 then
+      raise EInOutError.Create('failed to write UTF-8 output to stdout');
+    Inc(Offset, Written);
+    Dec(Remaining, Written);
+  end;
 end;
 
 procedure PrintHumanSummary(const AJSONText: UTF8String);
