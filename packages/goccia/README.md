@@ -74,7 +74,7 @@ end;
 
 ## Runnable Example (`examples/sort_files.mjs`)
 
-[examples/sort_files.mjs](examples/sort_files.mjs) is a small GocciaScript module that sorts four everyday files using `decide()` from `host:takt`, moving files whose entropy confidence exceeds `0.5` and holding uncertain files for review under `TTaktGocciaLimits.Strict`. [examples/sort_files_host.pas](examples/sort_files_host.pas) runs it inside a bare (`Engine.Bare := True`) `TGocciaEngine`:
+[examples/sort_files.mjs](examples/sort_files.mjs) is a small GocciaScript module that classifies four sample file descriptions using `decide()` from `host:takt`, returning a proposed sorting plan that routes files whose entropy confidence exceeds `0.5` and holds uncertain items for review under `TTaktGocciaLimits.Strict` without touching the filesystem. [examples/sort_files_host.pas](examples/sort_files_host.pas) runs it inside a bare (`Engine.Bare := True`) `TGocciaEngine` and prints the plan:
 
 ```sh
 cd packages/goccia

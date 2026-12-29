@@ -88,7 +88,7 @@ end;
 
 function ResolveScriptPath(const AExplicitPath: UTF8String): string;
 var
-  ExeDir: string;
+  ExecutableDirectory: string;
   Candidates: array[0..2] of string;
   I: Integer;
 begin
@@ -100,10 +100,10 @@ begin
       [string(AExplicitPath)]);
   end;
 
-  ExeDir := IncludeTrailingPathDelimiter(ExtractFileDir(ExpandFileName(
-    ParamStr(0))));
-  Candidates[0] := ExpandFileName(ExeDir + '..' + DirectorySeparator +
-    'examples' + DirectorySeparator + DEFAULT_SCRIPT_NAME);
+  ExecutableDirectory := IncludeTrailingPathDelimiter(ExtractFileDir(
+    ExpandFileName(ParamStr(0))));
+  Candidates[0] := ExpandFileName(ExecutableDirectory + '..' +
+    DirectorySeparator + 'examples' + DirectorySeparator + DEFAULT_SCRIPT_NAME);
   Candidates[1] := ExpandFileName('examples' + DirectorySeparator +
     DEFAULT_SCRIPT_NAME);
   Candidates[2] := ExpandFileName('packages' + DirectorySeparator + 'goccia' +
@@ -154,6 +154,15 @@ begin
   Result := TaktLoadLayaModel(ResolvedPath, tlbAuto);
 end;
 
+procedure WriteUTF8Line(const AText: UTF8String);
+var
+  Line: RawByteString;
+begin
+  Line := RawByteString(AText) + RawByteString(LineEnding);
+  if Length(Line) > 0 then
+    FileWrite(StdOutputHandle, Line[1], Length(Line));
+end;
+
 procedure PrintHumanSummary(const AJSONText: UTF8String);
 var
   RootData: TJSONData;
@@ -161,10 +170,10 @@ var
   ModelObject: TJSONObject;
   ResultsArray: TJSONArray;
   Item: TJSONObject;
-  Probs: TJSONObject;
+  Probabilities: TJSONObject;
   I: Integer;
   TopChoice: AnsiString;
-  TopProb: Double;
+  TopProbability: Double;
 begin
   RootData := GetJSON(AnsiString(AJSONText));
   try
@@ -183,16 +192,16 @@ begin
     for I := 0 to ResultsArray.Count - 1 do
     begin
       Item := ResultsArray.Objects[I];
-      Probs := Item.Objects['probabilities'];
+      Probabilities := Item.Objects['probabilities'];
       TopChoice := Item.Get('topChoice', AnsiString(''));
-      TopProb := Probs.Get(TopChoice, 0.0) * 100.0;
+      TopProbability := Probabilities.Get(TopChoice, 0.0) * 100.0;
       WriteLn(Format(
         '  %-20s  %-4s -> %-8s  (top %-8s %4.1f%%, conf %.2f, %.0f ms)', [
         UnicodeString(Item.Get('name', AnsiString(''))),
         UnicodeString(Item.Get('action', AnsiString(''))),
         UnicodeString(Item.Get('destination', AnsiString(''))),
         UnicodeString(TopChoice),
-        TopProb,
+        TopProbability,
         Item.Get('confidence', 0.0),
         Item.Get('latencyMs', 0.0)
       ]));
@@ -240,7 +249,7 @@ begin
 
       JSONPayload := UTF8Encode(RunResult.ResultText);
       if AOptions.OutputJSON then
-        WriteLn(UTF8Decode(JSONPayload))
+        WriteUTF8Line(JSONPayload)
       else
         PrintHumanSummary(JSONPayload);
       Result := 0;
