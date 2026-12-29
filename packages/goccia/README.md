@@ -72,6 +72,23 @@ begin
 end;
 ```
 
+## Runnable Example (`examples/sort_files.mjs`)
+
+[examples/sort_files.mjs](examples/sort_files.mjs) is a small GocciaScript module that classifies four sample file descriptions using `decide()` from `host:takt`, returning a proposed sorting plan that routes files whose entropy confidence exceeds `0.5` and holds uncertain items for review under `TTaktGocciaLimits.Strict` without touching the filesystem. [examples/sort_files_host.pas](examples/sort_files_host.pas) runs it inside a bare (`Engine.Bare := True`) `TGocciaEngine` and prints the plan:
+
+```sh
+cd packages/goccia
+lwpt install
+lwpt build sort-files
+./build/sort-files
+# Or run without downloaded weights using the synthetic reference engine:
+./build/sort-files --reference
+# Emit raw JSON returned by sort_files.mjs (also accepts --model <path.gguf> and --script <path.mjs>):
+./build/sort-files --json
+```
+
+When no `--model` or `--reference` flag is passed, `sort-files` resolves `Laya-Q8_0.gguf` from `TAKT_MODEL_PATH`, macOS `.app/Contents/Resources`, or `${XDG_CACHE_HOME:-~/.cache}/takt/` (run `../../build/takt fetch` from `packages/goccia/` first if the checkpoint is not cached yet).
+
 ## Testing
 
 - **Budget unit suite (needs no GocciaScript; discovered and run automatically by root `lwpt test` in CI):**

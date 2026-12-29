@@ -89,7 +89,7 @@ jobs:
           lwpt run build-lib-release
           lwpt run test-ffi
 
-      - name: GocciaScript adapter smoke
+      - name: GocciaScript adapter smoke and example
         working-directory: packages/goccia
         run: |
           set -euo pipefail
@@ -99,3 +99,14 @@ jobs:
             lwpt build --mode "$mode" smoke
             ./build/goccia-smoke
           done
+          lwpt build sort-files
+          ./build/sort-files --reference
+          LC_ALL=C LANG=C ./build/sort-files --reference --json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data["model"]["name"] == "takt-reference", data["model"]
+          assert data["threshold"] == 0.5, data["threshold"]
+          assert data["callsUsed"] == 4 and data["maxCalls"] == 8, (data["callsUsed"], data["maxCalls"])
+          assert len(data["results"]) == 4, len(data["results"])
+          assert all("\u2014" in item["preview"] for item in data["results"]), [i["preview"] for i in data["results"]]
+          '

@@ -37,6 +37,8 @@ Core `takt` has zero third-party runtime dependencies. Hosts embedding `GocciaSc
 lwpt test packages/goccia/source/units/Takt.Goccia.Budget.Test.pas
 # Live GocciaScript integration smoke test (host:takt module + frozen global + GCStress; also run in CI):
 (cd packages/goccia && lwpt install && lwpt build smoke && ./build/goccia-smoke)
+# Runnable GocciaScript file-sorting example (uses cached Laya-Q8_0.gguf, or pass --reference):
+(cd packages/goccia && lwpt build sort-files && ./build/sort-files)
 ```
 
 ## CLI usage
