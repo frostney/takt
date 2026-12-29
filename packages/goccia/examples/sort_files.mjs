@@ -1,10 +1,9 @@
-// Example GocciaScript module: sort everyday files using a host-provided
-// local takt decision engine under a strict call budget.
-import { callsUsed, decide, limits, modelInfo } from "host:takt";
+// Example GocciaScript module: sort sample files using host-provided
+// local takt decisions and host-provided move/hold actions.
+import { decide } from "host:takt";
+import { move, hold } from "host:files";
 
-const CONFIDENCE_THRESHOLD = 0.5;
-
-const FOLDERS = {
+const folders = {
   folder: {
     type: "choice",
     instructions: "Choose the folder for this file",
@@ -17,46 +16,19 @@ const FOLDERS = {
   },
 };
 
-const FILES = [
-  {
-    name: "IMG_4899.jpg",
-    preview: "Dental Clinic Invoice #882 — Balance due EUR 180.00",
-  },
-  {
-    name: "LH901_boarding.pdf",
-    preview: "Frankfurt to Lisbon — Seat 14A, Gate B22",
-  },
-  {
-    name: "IMG_4821.jpg",
-    preview: "Sunset over harbor cliffs — camera ISO 100 f/2.8",
-  },
-  {
-    name: "concert_ticket.pdf",
-    preview: "Town Hall String Quartet — Row C Seat 12, 19:30",
-  },
+const files = [
+  "IMG_4899.jpg\nDental Clinic Invoice #882 — Balance due EUR 180.00",
+  "LH901_boarding.pdf\nFrankfurt to Lisbon — Seat 14A, Gate B22",
+  "IMG_4821.jpg\nSunset over harbor cliffs — camera ISO 100 f/2.8",
+  "concert_ticket.pdf\nTown Hall String Quartet — Row C Seat 12, 19:30",
 ];
 
-const results = FILES.map((file) => {
-  const response = decide(file.name + "\n" + file.preview, FOLDERS);
-  const answer = response.answers.folder;
-  const confident = answer.confidence > CONFIDENCE_THRESHOLD;
-  return {
-    name: file.name,
-    preview: file.preview,
-    action: confident ? "move" : "hold",
-    destination: confident ? answer.choice : "review",
-    topChoice: answer.choice,
-    confidence: answer.confidence,
-    probabilities: answer.probabilities,
-    latencyMs: response.usage.latencyMs,
-    inputTokens: response.usage.inputTokens,
-  };
-});
+for (const file of files) {
+  const { folder } =
+    decide(file, folders).answers;
 
-JSON.stringify({
-  model: modelInfo(),
-  threshold: CONFIDENCE_THRESHOLD,
-  callsUsed: callsUsed(),
-  maxCalls: limits().maxCalls,
-  results,
-});
+  if (folder.confidence > 0.5)
+    move(file, folder.choice);
+  else
+    hold(file);
+}
